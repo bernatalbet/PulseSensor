@@ -1,0 +1,117 @@
+#include "stream.h"
+#include "sense.h"
+
+#include <stdio.h>
+
+#include "imu.h"
+#include "lps28dfw.h"
+#include "tmag5273.h"
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+
+#define QUEUE_LEN   32
+
+static QueueHandle_t s_q;
+static proto_io_t *volatile s_sink;
+static volatile int s_div = 1;
+
+static void send_header(proto_io_t *io)
+{
+    char b[512];
+    int n = snprintf(b, sizeof(b), "#HDR seq,t_ms");
+    for (int l = 0; l < PBUS_NUM_LANES; l++) {
+        n += snprintf(b + n, sizeof(b) - n, ",p%s", pbus_lane_name(l));
+    }
+    n += snprintf(b + n, sizeof(b) - n, ",ax,ay,az,gx,gy,gz");
+    for (int br = 0; br < 3; br++) {
+        for (int k = 0; k < 2; k++) {
+            char c = (char)('A' + br), t = k ? 'p' : 's';
+            n += snprintf(b + n, sizeof(b) - n, ",%c%c_x,%c%c_y,%c%c_z,%c%c_a", c, t, c, t, c, t, c, t);
+        }
+    }
+    n += snprintf(b + n, sizeof(b) - n, ",flags\n");
+    io->write(io, b, (size_t)n);
+
+    proto_printf(io, "#SCALE rate_hz=%d div=%d p_lsb_per_hpa=%.0f p_delay_frames=1 "
+                     "acc_mg_per_lsb=%.3f gyr_mdps_per_lsb=%.1f mag_mT_full_scale=%.0f ang_lsb_per_deg=%d\n",
+                 SENSE_RATE_HZ, s_div, lps28_lsb_per_hpa(), IMU_ACC_MG_PER_LSB, IMU_GYR_MDPS_PER_LSB,
+                 TMAG_FULL_SCALE_MT, TMAG_ANGLE_LSB_DEG);
+}
+
+static void stream_task(void *arg)
+{
+    (void)arg;
+    sense_sample_t s;
+    char b[640];
+    uint32_t last_drops = 0;
+    for (;;) {
+        if (xQueueReceive(s_q, &s, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        proto_io_t *io = s_sink;
+        if (!io || (s.seq % (uint32_t)s_div) != 0) {
+            continue;
+        }
+        sense_stats_t st;
+        sense_get_stats(&st, false);
+        bool dropped = st.q_drops != last_drops;
+        last_drops = st.q_drops;
+
+        int n = snprintf(b, sizeof(b), "$D,%lu,%lld", (unsigned long)s.seq, s.t_us / 1000);
+        for (int l = 0; l < PBUS_NUM_LANES; l++) {
+            n += snprintf(b + n, sizeof(b) - n, ",%ld", (long)s.p[l]);
+        }
+        for (int i = 0; i < 6; i++) {
+            n += snprintf(b + n, sizeof(b) - n, ",%d", s.imu[i]);
+        }
+        for (int br = 0; br < 3; br++) {
+            for (int k = 0; k < 2; k++) {
+                int l = br * 3 + k;
+                n += snprintf(b + n, sizeof(b) - n, ",%d,%d,%d,%u",
+                              s.mag[l][0], s.mag[l][1], s.mag[l][2], s.ang[l]);
+            }
+        }
+        uint32_t flags = (uint32_t)s.p_nack | (uint32_t)s.p_stale << 9 | (uint32_t)s.m_nack << 18 |
+                         (uint32_t)s.imu_err << 27 | (uint32_t)dropped << 28;
+        n += snprintf(b + n, sizeof(b) - n, ",%lx\n", (unsigned long)flags);
+        if (n > 0 && n < (int)sizeof(b)) {
+            io->write(io, b, (size_t)n);
+        }
+    }
+}
+
+esp_err_t stream_init(void)
+{
+    s_q = xQueueCreate(QUEUE_LEN, sizeof(sense_sample_t));
+    if (!s_q) {
+        return ESP_ERR_NO_MEM;
+    }
+    sense_subscribe(s_q);
+    xTaskCreatePinnedToCore(stream_task, "stream", 4096, NULL, 6, NULL, 0);
+    return ESP_OK;
+}
+
+esp_err_t stream_start(proto_io_t *sink, int divider)
+{
+    if (divider < 1) {
+        divider = 1;
+    }
+    s_div = divider;
+    esp_err_t err = sense_start();
+    if (err != ESP_OK) {
+        return err;
+    }
+    send_header(sink);
+    xQueueReset(s_q);
+    s_sink = sink;
+    return ESP_OK;
+}
+
+void stream_stop(void)
+{
+    s_sink = NULL;
+}
+
+bool stream_active(void) { return s_sink != NULL; }
