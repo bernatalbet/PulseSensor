@@ -13,16 +13,7 @@ MCU: **ESP32-S3-MINI-1-N8** (8 MB flash, no PSRAM). Framework: ESP-IDF v6.0.x.
 
 ### 1.1 Sensor matrix (top view)
 
-```
-            artery direction ─────────────────────────────►
-                 Chi (proximal)     Guan (middle)      Cun (distal)
-                 ┌───────────┐      ┌───────────┐      ┌───────────┐
-  across  ▲      │  P1  ●    │      │  P1  ●    │      │  P1  ●    │
-  artery  │3.3mm │  P2  ●    │      │  P2  ●    │      │  P2  ●    │
-          ▼3.3mm │  P3  ●    │      │  P3  ●    │      │  P3  ●    │
-                 └───────────┘      └───────────┘      └───────────┘
-                    branch          ◄── 18.4 mm ──►      branch
-```
+![Sensor matrix, top view: 3 branches (Chi, Guan, Cun) 18.4 mm apart along the radial artery, each with 3 pressure sensors P1-P3 at 3.3 mm pitch across it](img/sensor_matrix.svg)
 
 - 3 identical **branches** (A, B, C), 18.4 mm apart along the artery.
 - Each branch: 3 pressure sensors in a row **perpendicular** to the artery, 3.3 mm pitch →
@@ -165,7 +156,7 @@ the other; the low time of the PWM is the drive time (slow decay into brake).
 | 34/36/35 | I2C_SDA_A1/A2/A3 | Open-drain           | Branch A |
 | 39/38/37 | I2C_SDA_B1/B2/B3 | Open-drain           | Branch B |
 | 42/41/40 | I2C_SDA_C1/C2/C3 | Open-drain           | Branch C |
-| 43/44| TXD0/RXD0      | Unused                     | Module pins 39/40 |
+| 43/44| TXD0/RXD0      | Unused (using USB instead right now)                     | Module pins 39/40 |
 
 **Power-domain rule:** while the sensor rail is off (VCC_EN high), SCL (IO33) and all 6
 motor inputs must be **low or Hi-Z**, so the unpowered parts are not back-powered through
@@ -176,17 +167,46 @@ low before it releases SCL high or enables the motor drivers.
 
 ---
 
+## 3b. Power (250 mAh cell)
+
+Streaming at 200 Hz can't use sleep modes, so the firmware cuts the continuous loads:
+
+| Measure | Where |
+|---------|-------|
+| WiFi stays in modem sleep (`WIFI_PS_MIN_MODEM`) while streaming; frames go out in ~100 ms batches (`STREAM_BATCH_MS`), awake ~10 ms after each burst | `stream.c`, `link_wifi.c`, `sdkconfig.defaults` |
+| WiFi max TX power 8.5 dBm (`LINK_WIFI_TX_POWER_QDBM`) | `link_wifi.h` |
+| CPU at 80 MHz; pbus bit timing uses absolute deadlines so SCL stays at 100 kHz | `sdkconfig.defaults`, `pbus.c` |
+| TMAG5273 in trigger mode: 3 mA only during the ~0.7 ms conversion, ~5 µA otherwise | `tmag5273.c`, `sense.c` |
+
+Trade-offs: the stream arrives in 100 ms bursts and host commands over WiFi can take up to
+one beacon interval (~100 ms) to arrive. Check `sense stats` (`max_slot_us`, `missed_slots`)
+after changing the CPU frequency.
+
 ## 4. Behavior
 
 ### 4.1 Power states
 
-```
-          USB inserted / flip gesture
- DEEP_SLEEP ─────────────────────────► AWAKE (WiFi searching host)
-     ▲                                     │ host connects
-     │ 5 min without host                  ▼
-     │ and no USB                     CONNECTED ──► STREAMING (sensor rail ON)
-     └─────────────────────────────────────┘ ◄──── stop / disconnect
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> AWAKE : power-up
+    DEEP_SLEEP --> AWAKE : USB inserted<br/>or flip gesture
+    AWAKE --> CONNECTED : host connects<br/>(USB console or TCP)
+    CONNECTED --> STREAMING : stream on<br/>(sensor rail ON)
+    STREAMING --> CONNECTED : stream off
+    STREAMING --> AWAKE : host disconnects
+    CONNECTED --> AWAKE : host disconnects
+    AWAKE --> DEEP_SLEEP : 5 min without host<br/>and no USB
+
+    note right of DEEP_SLEEP
+        From any state: sleep command,
+        or V_BAT below 3.3 V for 10 s
+    end note
+
+    AWAKE : AWAKE
+    AWAKE : WiFi searching / waiting for host
+    DEEP_SLEEP : DEEP_SLEEP
+    DEEP_SLEEP : rail off, pins held, EXT1 wake
 ```
 
 - **Wake sources:** `USB_PRESENT` rising, or the accelerometer **flip gesture**: from face-up,

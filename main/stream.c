@@ -2,6 +2,7 @@
 #include "sense.h"
 
 #include <stdio.h>
+#include <string.h>
 
 #include "imu.h"
 #include "lps28dfw.h"
@@ -12,6 +13,14 @@
 #include "freertos/task.h"
 
 #define QUEUE_LEN   32
+
+/* Frames are sent in batches of ~STREAM_BATCH_MS: a few large TCP segments
+ * instead of 200 small packets per second, so the radio can sleep (modem
+ * sleep) between batches. The host sees the same lines, in bursts. */
+#define STREAM_BATCH_MS     100
+#define FRAME_MAX           900
+
+static char s_batch[10 * 1024];
 
 static QueueHandle_t s_q;
 static proto_io_t *volatile s_sink;
@@ -48,13 +57,21 @@ static void stream_task(void *arg)
 {
     (void)arg;
     sense_sample_t s;
-    char b[900];
+    char b[FRAME_MAX];
     uint32_t last_drops = 0;
+    proto_io_t *bio = NULL;                 /* sink the batch is for */
+    size_t blen = 0;
+    int bframes = 0;
     for (;;) {
         if (xQueueReceive(s_q, &s, portMAX_DELAY) != pdTRUE) {
             continue;
         }
         proto_io_t *io = s_sink;
+        if (io != bio) {                    /* stream stopped / restarted: drop the batch */
+            bio = io;
+            blen = 0;
+            bframes = 0;
+        }
         if (!io || (s.seq % (uint32_t)s_div) != 0) {
             continue;
         }
@@ -84,8 +101,21 @@ static void stream_task(void *arg)
         uint32_t flags = (uint32_t)s.p_nack | (uint32_t)s.p_stale << 9 | (uint32_t)s.m_nack << 18 |
                          (uint32_t)s.imu_err << 27 | (uint32_t)dropped << 28;
         n += snprintf(b + n, sizeof(b) - n, ",%lx\n", (unsigned long)flags);
-        if (n > 0 && n < (int)sizeof(b)) {
-            io->write(io, b, (size_t)n);
+        if (n <= 0 || n >= (int)sizeof(b)) {
+            continue;
+        }
+        if (blen + (size_t)n > sizeof(s_batch)) {
+            io->write(io, s_batch, blen);
+            blen = 0;
+            bframes = 0;
+        }
+        memcpy(s_batch + blen, b, (size_t)n);
+        blen += (size_t)n;
+        int per_batch = SENSE_SLOT_HZ * STREAM_BATCH_MS / 1000 / s_div;
+        if (++bframes >= per_batch) {       /* per_batch < 1 (big divider): every frame */
+            io->write(io, s_batch, blen);
+            blen = 0;
+            bframes = 0;
         }
     }
 }

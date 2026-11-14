@@ -56,15 +56,18 @@ activity is constant and reproducible:
 
 | # | Action | Bus time @100 kHz |
 |---|--------|-------------------|
+| 0 | **trigger** 6 × TMAG5273 (standby/trigger mode, one write) | ~0.3 ms |
 | 1 | read 9 × LPS28DFW (conversion started in the previous slot) | ~0.9 ms |
 | 2 | **trigger** all 9 (one broadcast write; fixed offset from the timer edge) | ~0.3 ms |
-| 3 | read 6 × TMAG5273 (X, Y, Z, angle) | ~1.1 ms |
-| 4 | LSM6DSO (hardware I²C) | ~0.4 ms |
-| 5 | control loop, publish frame | < 0.05 ms |
-|   | **total** | **~2.7 ms of 5 ms** |
+| 3 | LSM6DSO (hardware I²C) | ~0.4 ms |
+| 4 | read 6 × TMAG5273 (X, Y, Z, angle; converted during 1–3) | ~1.1 ms |
+| 5 | control loop, publish frame | < 0.1 ms |
+|   | **total** | **~3.0 ms of 5 ms** |
 
 - Frame timestamp = trigger instant of the pressure it carries. The magnetic data is
-  ~1.2 ms after the next trigger (`m_t_us` internally).
+  the middle of its conversion, ~0.5 ms into the slot (`m_t_us` internally).
+- TMAG conversion (3 axes, +70 µs start): 8x ≈ 0.7 ms, 16x ≈ 1.4 ms, both done before
+  step 4; 32x ≈ 2.9 ms, step 4 waits for it.
 - `sense stats` reports `missed_slots`, `max_slot_us` and `max_jitter_us` (trigger
   deviation from the ideal 5 ms grid).
 - Pressure averaging defaults to 8 (the conversion must finish within one slot; `stale`

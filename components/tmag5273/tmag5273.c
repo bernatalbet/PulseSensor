@@ -8,7 +8,8 @@
 
 #define MAG_CH_XYZ              0x7
 #define DC2_LOW_NOISE           (1u << 4)
-#define OP_CONTINUOUS           0x2
+#define OP_STANDBY              0x0     /* trigger mode: one conversion per trigger */
+#define REG_TRIGGER             0x80    /* register-address MSB = conversion trigger */
 
 static pbus_lanes_t wr(pbus_lanes_t lanes, uint8_t reg, uint8_t v)
 {
@@ -22,8 +23,24 @@ pbus_lanes_t tmag_config(pbus_lanes_t lanes, tmag_plane_t plane, uint8_t conv_av
     ack &= wr(lanes, REG_DEVICE_CONFIG_1, (uint8_t)((conv_avg & 7) << 2)); /* std 3-byte I2C read */
     ack &= wr(lanes, REG_SENSOR_CONFIG_1, (uint8_t)(MAG_CH_XYZ << 4));
     ack &= wr(lanes, REG_SENSOR_CONFIG_2, (uint8_t)((plane & 3) << 2));  /* +-133 mT ranges */
-    ack &= wr(lanes, REG_DEVICE_CONFIG_2, DC2_LOW_NOISE | OP_CONTINUOUS);
+    ack &= wr(lanes, REG_DEVICE_CONFIG_2, DC2_LOW_NOISE | OP_STANDBY);
     return ack;
+}
+
+pbus_lanes_t tmag_trigger(pbus_lanes_t lanes)
+{
+    /* Standard write with the trigger bit set (datasheet 6.5.1.3.1), rewriting
+     * DEVICE_CONFIG_2 with its current value. */
+    return wr(lanes, REG_TRIGGER | REG_DEVICE_CONFIG_2, DC2_LOW_NOISE | OP_STANDBY);
+}
+
+uint32_t tmag_conv_us(uint8_t conv_avg)
+{
+    /* Datasheet table 6-4, three axes: 10.0 / 5.7 / 3.1 / 1.6 / 0.8 / 0.4 kSPS,
+     * + 70 us standby -> measure, + ~15 % margin (oscillator, CORDIC). */
+    static const uint16_t us[6] = {100, 175, 323, 625, 1250, 2500};
+    uint32_t t = us[conv_avg > 5 ? 5 : conv_avg] + 70;
+    return t + t / 7;
 }
 
 pbus_lanes_t tmag_read(pbus_lanes_t lanes, int16_t xyz[PBUS_NUM_LANES][3], uint16_t ang[PBUS_NUM_LANES])

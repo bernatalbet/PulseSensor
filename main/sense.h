@@ -4,15 +4,16 @@
  * A hardware timer (GPTimer) ticks every SENSE_SLOT_US. Every slot does the same
  * work in the same order, so bus activity is constant and reproducible:
  *
+ *   0. TMAG TRIGGER     (6 x TMAG5273 in standby mode: one conversion per slot)
  *   1. pressure READ    (9 x LPS28DFW, conversion started in the previous slot)
  *   2. pressure TRIGGER (one broadcast write, all 9 at once; constant offset from
- *                        the timer edge because step 1 has a fixed duration)
- *   3. 6 x TMAG5273     (shaft + platform of every branch)
- *   4. LSM6DSO          (hardware I2C)
+ *                        the timer edge because steps 0-1 have a fixed duration)
+ *   3. LSM6DSO          (hardware I2C)
+ *   4. TMAG READ        (conversion done by now; waits only with >= 32x averaging)
  *   5. control loop callback, then the frame is published
  *
- * Frame timestamp t_us = trigger instant of the pressure it carries. Magnetic and IMU
- * data are read ~1.2 ms after the *next* trigger (m_t_us). Lower rates: decimate on
+ * Frame timestamp t_us = trigger instant of the pressure it carries. Magnetic data:
+ * m_t_us = middle of its conversion, ~0.5 ms into the slot. Lower rates: decimate on
  * the host (with filtering).
  */
 #pragma once

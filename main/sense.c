@@ -12,6 +12,7 @@
 #include "driver/gptimer.h"
 #include "esp_attr.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -42,6 +43,7 @@ static lps28_avg_t s_avg = LPS28_AVG_8;      /* conversion must end within one s
 static tmag_plane_t s_plane_shaft = TMAG_ANGLE_XZ;
 static tmag_plane_t s_plane_plat = TMAG_ANGLE_OFF;   /* height uses raw XYZ + LUT */
 static uint8_t s_mavg = 3;              /* 8x */
+static uint8_t s_mavg_cfg = 3;          /* the value the sensors were configured with */
 
 /* ------------------------------------------------------------------ timer */
 
@@ -82,11 +84,18 @@ static void read_pressure(sense_sample_t *s)
     s->p_stale = ack & ~rdy;
 }
 
-static void read_mag(sense_mag_t *m)
+/* t_trig: when tmag_trigger() ran, trig_ack: lanes that ACKed it. Waits for the
+ * conversion if it is not done yet (only with long averaging). */
+static void read_mag(sense_mag_t *m, int64_t t_trig, pbus_lanes_t trig_ack)
 {
-    m->t_us = esp_timer_get_time();
+    uint32_t conv = tmag_conv_us(s_mavg_cfg);
+    int64_t wait = t_trig + conv - esp_timer_get_time();
+    if (wait > 0) {
+        esp_rom_delay_us((uint32_t)wait);
+    }
+    m->t_us = t_trig + conv / 2;            /* middle of the conversion */
     pbus_lanes_t ack = tmag_read(SENSE_TMAG_LANES, m->mag, m->ang);
-    m->m_nack = SENSE_TMAG_LANES & ~ack;
+    m->m_nack = SENSE_TMAG_LANES & ~(ack & trig_ack);
 }
 
 static void publish(sense_sample_t *s)
@@ -137,6 +146,10 @@ static void sense_task(void *arg)
         xSemaphoreTake(s_op, portMAX_DELAY);
         memset(&cur, 0, sizeof(cur));
 
+        /* 0. start the magnetic conversion; it runs while the bus does 1, 2, 3 */
+        int64_t t_mtrig = esp_timer_get_time();
+        pbus_lanes_t mtrig_ack = tmag_trigger(SENSE_TMAG_LANES);
+
         /* 1. pressure converted since the previous trigger (fixed duration) */
         read_pressure(&cur);
         cur.t_us = t_prev_trig;             /* sample instant = its trigger */
@@ -159,15 +172,15 @@ static void sense_task(void *arg)
         }
         t_prev_trig = tt;
 
-        /* 3. magnetic sensors */
-        read_mag(&mag);
+        /* 3. IMU (hardware I2C) */
+        cur.imu_err = imu_read_raw(cur.imu) != ESP_OK;
+
+        /* 4. magnetic sensors, triggered in step 0 */
+        read_mag(&mag, t_mtrig, mtrig_ack);
         memcpy(cur.mag, mag.mag, sizeof(cur.mag));
         memcpy(cur.ang, mag.ang, sizeof(cur.ang));
         cur.m_nack = mag.m_nack;
         cur.m_t_us = mag.t_us;
-
-        /* 4. IMU */
-        cur.imu_err = imu_read_raw(cur.imu) != ESP_OK;
         xSemaphoreGive(s_op);
 
         /* 5. control loop (fills the control telemetry of the frame) */
@@ -209,6 +222,7 @@ esp_err_t sense_configure(char *report, size_t n)
     pbus_lanes_t p = lps28_config(PBUS_ALL, s_fs, s_avg);
     pbus_lanes_t ms = tmag_config(SENSE_SHAFT_LANES, s_plane_shaft, s_mavg);
     pbus_lanes_t mp = tmag_config(SENSE_PLAT_LANES, s_plane_plat, s_mavg);
+    s_mavg_cfg = s_mavg;
     xSemaphoreGive(s_op);
 
     char a[48], b[48];
@@ -271,10 +285,11 @@ esp_err_t sense_get(sense_sample_t *out)
     xSemaphoreTake(s_op, portMAX_DELAY);
     memset(out, 0, sizeof(*out));
     out->t_us = esp_timer_get_time();
+    pbus_lanes_t mtrig_ack = tmag_trigger(SENSE_TMAG_LANES);
     lps28_trigger(PBUS_ALL);
     vTaskDelay(pdMS_TO_TICKS(40));          /* longest supported conversion */
     read_pressure(out);
-    read_mag(&m);
+    read_mag(&m, out->t_us, mtrig_ack);
     memcpy(out->mag, m.mag, sizeof(out->mag));
     memcpy(out->ang, m.ang, sizeof(out->ang));
     out->m_nack = m.m_nack;

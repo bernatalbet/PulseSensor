@@ -67,17 +67,29 @@ static inline IRAM_ATTR void dly(uint32_t cycles)
     }
 }
 
+/* Absolute deadlines: every edge is placed at start + n * quarter/half period,
+ * so the instruction overhead between edges does not stretch the clock (this
+ * matters at 80 MHz, where one half period is only 400 cycles). */
+static inline IRAM_ATTR uint32_t cc_now(void) { return esp_cpu_get_cycle_count(); }
+
+static inline IRAM_ATTR void until(uint32_t t)
+{
+    while ((int32_t)(esp_cpu_get_cycle_count() - t) < 0) {
+    }
+}
+
 /* ---------------- bit level (SCL low on entry/exit unless noted) ----------- */
 
 /* From idle (SCL high, SDA released). */
 static IRAM_ATTR void p_start(uint32_t m)
 {
     CRIT_IN();
+    uint32_t t = cc_now();
     SDA_REL(m);
     SCL_HI();
-    dly(s_hp);
+    until(t += s_hp);
     SDA_LOW(m);
-    dly(s_hp);
+    until(t += s_hp);
     SCL_LO();
     CRIT_OUT();
 }
@@ -85,13 +97,14 @@ static IRAM_ATTR void p_start(uint32_t m)
 static IRAM_ATTR void p_rstart(uint32_t m)
 {
     CRIT_IN();
-    dly(s_q);
+    uint32_t t = cc_now();
+    until(t += s_q);
     SDA_REL(m);
-    dly(s_hp - s_q);
+    until(t += s_hp - s_q);
     SCL_HI();
-    dly(s_hp);
+    until(t += s_hp);
     SDA_LOW(m);
-    dly(s_hp);
+    until(t += s_hp);
     SCL_LO();
     CRIT_OUT();
 }
@@ -99,13 +112,14 @@ static IRAM_ATTR void p_rstart(uint32_t m)
 static IRAM_ATTR void p_stop(uint32_t m)
 {
     CRIT_IN();
-    dly(s_q);
+    uint32_t t = cc_now();
+    until(t += s_q);
     SDA_LOW(m);
-    dly(s_hp - s_q);
+    until(t += s_hp - s_q);
     SCL_HI();
-    dly(s_hp);
+    until(t += s_hp);
     SDA_REL(m);
-    dly(s_hp * 2);  /* bus free time */
+    until(t += s_hp * 2);   /* bus free time */
     CRIT_OUT();
 }
 
@@ -113,20 +127,21 @@ static IRAM_ATTR void p_stop(uint32_t m)
 static IRAM_ATTR uint32_t p_tx(uint32_t m, const uint32_t ones[8])
 {
     CRIT_IN();
+    uint32_t t = cc_now();
     for (int k = 0; k < 8; k++) {
-        dly(s_q);
+        until(t += s_q);
         SDA_REL(ones[k]);
         SDA_LOW(m & ~ones[k]);
-        dly(s_hp - s_q);
+        until(t += s_hp - s_q);
         SCL_HI();
-        dly(s_hp);
+        until(t += s_hp);
         SCL_LO();
     }
-    dly(s_q);
+    until(t += s_q);
     SDA_REL(m);
-    dly(s_hp - s_q);
+    until(t += s_hp - s_q);
     SCL_HI();
-    dly(s_hp);
+    until(t += s_hp);
     uint32_t in = SDA_IN();
     SCL_LO();
     CRIT_OUT();
@@ -136,22 +151,23 @@ static IRAM_ATTR uint32_t p_tx(uint32_t m, const uint32_t ones[8])
 static IRAM_ATTR void p_rx(uint32_t m, bool ack, uint32_t samples[8])
 {
     CRIT_IN();
-    dly(s_q);
+    uint32_t t = cc_now();
+    until(t += s_q);
     SDA_REL(m);
-    dly(s_hp - s_q);
+    until(t += s_hp - s_q);
     for (int k = 0; k < 8; k++) {
         SCL_HI();
-        dly(s_hp);
+        until(t += s_hp);
         samples[k] = SDA_IN();
         SCL_LO();
-        dly(s_hp);
+        until(t += s_hp);
     }
     if (ack) {
         SDA_LOW(m);
     }
-    dly(s_hp);
+    until(t += s_hp);
     SCL_HI();
-    dly(s_hp);
+    until(t += s_hp);
     SCL_LO();
     CRIT_OUT();
 }

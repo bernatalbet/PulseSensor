@@ -7,7 +7,9 @@ CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
 # Console over the built-in USB-Serial-JTAG
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 
-CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+# 80 MHz: the bit-banged pbus has deadline timing, WiFi runs fine; ~3x less
+# CPU current than 240 MHz while the pbus busy-waits half of every slot.
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_80=y
 CONFIG_FREERTOS_HZ=1000
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
 
@@ -16,3 +18,11 @@ CONFIG_MDNS_ENABLE_CONSOLE_CLI=n
 
 # Fast flip-gesture wakes: skip image validation when waking from deep sleep
 CONFIG_BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP=y
+
+# Power: WiFi modem sleep while streaming (stream is sent in ~100 ms batches).
+# Stay awake only ~10 ms after a packet (default 50 ms) - enough for the host's
+# TCP ACKs on a LAN; then sleep until the next batch / beacon.
+CONFIG_ESP_WIFI_SLP_DEFAULT_MIN_ACTIVE_TIME=10
+CONFIG_ESP_WIFI_SLP_IRAM_OPT=y
+# Room for ~2 batches in flight while ACKs are buffered by the AP
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=16384

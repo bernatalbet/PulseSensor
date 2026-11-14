@@ -71,7 +71,8 @@ static void serve_client(int sock)
 
     s_tio.sock = sock;
     s_client = true;
-    esp_wifi_set_ps(WIFI_PS_NONE);              /* low latency while a host is connected */
+    /* Stay in modem sleep: the stream is batched (stream.c), so the radio sleeps
+     * between bursts. Host commands may wait up to one beacon interval (~100 ms). */
     proto_printf(&s_tio.io, "#EVT ready\n");
 
     char line[256];
@@ -105,7 +106,6 @@ static void serve_client(int sock)
     s_tio.sock = -1;
     xSemaphoreGive(s_tio.lock);
     s_client = false;
-    esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
     close(sock);
 }
 
@@ -216,6 +216,7 @@ void link_wifi_start(void)
     s_started = true;
     ESP_ERROR_CHECK(esp_wifi_start());
     esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+    esp_wifi_set_max_tx_power(LINK_WIFI_TX_POWER_QDBM);
     if (!s_srv_task) {
         xTaskCreatePinnedToCore(server_task, "tcp_srv", 6144, NULL, 5, &s_srv_task, 0);
     }

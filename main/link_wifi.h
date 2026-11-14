@@ -15,6 +15,10 @@
 #define LINK_WIFI_PORT      3333
 #define LINK_WIFI_HOSTNAME  "pulsesensor"
 
+/* Max TX power in 0.25 dBm units (34 = 8.5 dBm; default was 20 dBm). The host
+ * is close: lower power cuts the TX current peaks. Raise if the link drops. */
+#define LINK_WIFI_TX_POWER_QDBM 34
+
 void      link_wifi_start(void);            /* no-op without stored credentials */
 void      link_wifi_stop(void);
 bool      link_wifi_client_connected(void);
