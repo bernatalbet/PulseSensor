@@ -43,13 +43,32 @@ MCU: **ESP32-S3-MINI-1-N8** (8 MB flash, no PSRAM). Framework: ESP-IDF v6.0.x.
   external force exceeds their holding force, the platform pops up instead of breaking
   the cord or mechanism.
 
+### 1.2b Drive numbers
+
+- 6 mm coreless gear motor NFP-612-531-MG, 4-stage planetary, **531:1**.
+- Spool Ø4 mm on the output shaft → 12.6 mm of cord per turn. Full platform travel is
+  6.4 mm ≈ **0.51 turn (~183°)**.
+
+### 1.2c Bodies and magnets (per branch)
+
+- **Fixed:** housing + main PCB. The **platform TMAG** (SDA2) is soldered on the main
+  PCB and sees a magnet glued on the primary arm.
+- **Primary arm** (moves with every press): carries the motor, the spool and the sensor
+  head. The head is a small PCB with the 3 pressure sensors on the wrist side and the
+  **shaft TMAG** (SDA1) on the other side, next to the shaft magnet. It is connected to the
+  main PCB through a 6-pin FPC (VCC, GND, SCL, SDA1, SDA2, SDA3).
+- **Protection (secondary) platform:** normally fixed, held down by 2 magnets (left,
+  horizontal). The cord runs from the motor spool to it and shares the arm's pivot. It only
+  lifts under mechanical overload.
+- **Return magnets** (right, vertical): pull the arm up, so the cord stays taut.
+
 ### 1.3 Position feedback (per branch)
 
 There is no current sensing. Feedback comes only from two TMAG5273 3D Hall sensors:
 
 | Sensor          | What it sees                                      | Output after calibration      |
 |-----------------|---------------------------------------------------|-------------------------------|
-| **Shaft TMAG**  | Diametrically magnetized magnet on output shaft   | Shaft angle (non-linear → LUT)|
+| **Shaft TMAG**  | Diametrically magnetized magnet on output shaft, magnet beside the sensor, field rotates in **XZ** | Shaft angle (non-linear → LUT)|
 | **Platform TMAG** | Fixed on the structure, sees the moving platform | Platform height (non-linear → LUT) |
 
 **Breakaway detection**: platform height changes while the shaft angle does not (or does

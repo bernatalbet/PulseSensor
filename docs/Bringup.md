@@ -40,13 +40,13 @@ Raw access, e.g. LPS28DFW CTRL_REG1 on branch A:
 | 2 | Press a finger on each sensor | That lane rises |
 | 3 | `mag` | 6 lanes, \|B\| of a few mT to tens of mT near magnets. Turn a shaft by hand → its `ang` moves |
 | 4 | `imu` | \|a\| ≈ 1 g, gyro ≈ 0 at rest |
-| 5 | `stream on`, wait 10 s, `stream off`, `sense stats` | `overruns=0`, `max_us` < 5000, `q_drops=0` |
-| 6 | `python Tools/ps_plot.py --ac` | Live 3×3 pressure; pulse visible on the wrist |
+| 5 | `stream on`, wait 10 s, `stream off`, `sense stats` | `missed_slots=0`, `max_slot_us` < 5000, `max_jitter_us` small (tens of µs), `q_drops=0` |
+| 6 | `python Tools/ps_gui.py` → Start stream, "Pulse view" | Live 3×3 pressure; pulse visible on the wrist; "Pulse matrix" tab shows which sensor sees the largest pulse |
 
 ## 3. Motors (rail on)
 
 `motor A 30 150`: 30 % for 150 ms, then automatic brake. `motor A -30 150`: other
-direction. `motor all coast`. Max 5000 ms per jog. Check on the scope that the idle
+direction. `motor all coast`. Max 60000 ms per jog (long runs are for the cord-free shaft calibration). Check on the scope that the idle
 inputs are HIGH/HIGH (brake) and that the PWM input shows 20 kHz with its **low** time = duty.
 
 ## 4. Deep sleep and wake

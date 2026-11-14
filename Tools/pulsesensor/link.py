@@ -66,6 +66,7 @@ class Device:
         self.port = port
         self.ser = serial.Serial(port, baud, timeout=0.05)
         self._rx: Queue[str] = Queue()
+        self._cmd_lock = threading.Lock()
         self._stop = False
         self.on_async = None        # callback(line) for #EVT / log lines
         self.on_sample = None       # callback(Sample) for $D lines
@@ -122,6 +123,11 @@ class Device:
         self.ser.write((line.strip() + "\n").encode())
 
     def command(self, line: str, timeout: float = 3.0, check: bool = True) -> Reply:
+        """Send one command and wait for OK/ERR. Thread-safe (one command at a time)."""
+        with self._cmd_lock:
+            return self._command(line, timeout, check)
+
+    def _command(self, line: str, timeout: float, check: bool) -> Reply:
         while not self._rx.empty():         # drop stale lines
             self._rx.get_nowait()
         self.write_line(line)

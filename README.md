@@ -29,8 +29,10 @@ components/
   leds/          LEDC pattern engine
   imu/           LSM6DSO (hardware I2C)
 Tools/           Python host tools (pip install -r Tools/requirements.txt)
+                 ps_gui.py = control panel: live plots, motors, calibration
+                 tests/ = calibration math + simulated-device tests
 ```
 
 ## Status
 
-Phase 0–1 (bring-up firmware). See the plan for what comes next.
+Phases 0–3 (bring-up, sensors, slot-scheduled sampling, host GUI). See the plan for what comes next.

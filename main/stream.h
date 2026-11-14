@@ -1,7 +1,7 @@
 /*
  * ASCII data stream. Line format (one per frame / divider):
  *
- *   $D,seq,t_ms,pA1..pC3,ax,ay,az,gx,gy,gz,
+ *   $D,seq,t_us,pA1..pC3,ax,ay,az,gx,gy,gz,
  *      As_x,As_y,As_z,As_a, Ap_x,Ap_y,Ap_z,Ap_a, (B..., C...),flags
  *
  *   s = shaft TMAG (lane x1), p = platform TMAG (lane x2), a = angle 1/16 deg

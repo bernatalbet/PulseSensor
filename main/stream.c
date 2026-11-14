@@ -20,7 +20,7 @@ static volatile int s_div = 1;
 static void send_header(proto_io_t *io)
 {
     char b[512];
-    int n = snprintf(b, sizeof(b), "#HDR seq,t_ms");
+    int n = snprintf(b, sizeof(b), "#HDR seq,t_us");
     for (int l = 0; l < PBUS_NUM_LANES; l++) {
         n += snprintf(b + n, sizeof(b) - n, ",p%s", pbus_lane_name(l));
     }
@@ -34,9 +34,9 @@ static void send_header(proto_io_t *io)
     n += snprintf(b + n, sizeof(b) - n, ",flags\n");
     io->write(io, b, (size_t)n);
 
-    proto_printf(io, "#SCALE rate_hz=%d div=%d p_lsb_per_hpa=%.0f p_delay_frames=1 "
+    proto_printf(io, "#SCALE rate_hz=%d div=%d mag_hz=%d p_lsb_per_hpa=%.0f p_delay_frames=%d "
                      "acc_mg_per_lsb=%.3f gyr_mdps_per_lsb=%.1f mag_mT_full_scale=%.0f ang_lsb_per_deg=%d\n",
-                 SENSE_RATE_HZ, s_div, lps28_lsb_per_hpa(), IMU_ACC_MG_PER_LSB, IMU_GYR_MDPS_PER_LSB,
+                 sense_get_rate(), s_div, SENSE_SLOT_HZ, lps28_lsb_per_hpa(), sense_p_delay_frames(), IMU_ACC_MG_PER_LSB, IMU_GYR_MDPS_PER_LSB,
                  TMAG_FULL_SCALE_MT, TMAG_ANGLE_LSB_DEG);
 }
 
@@ -59,7 +59,7 @@ static void stream_task(void *arg)
         bool dropped = st.q_drops != last_drops;
         last_drops = st.q_drops;
 
-        int n = snprintf(b, sizeof(b), "$D,%lu,%lld", (unsigned long)s.seq, s.t_us / 1000);
+        int n = snprintf(b, sizeof(b), "$D,%lu,%lld", (unsigned long)s.seq, s.t_us);
         for (int l = 0; l < PBUS_NUM_LANES; l++) {
             n += snprintf(b + n, sizeof(b) - n, ",%ld", (long)s.p[l]);
         }

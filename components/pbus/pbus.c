@@ -36,7 +36,7 @@ static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t s_freq;
 static volatile bool s_parked = true; /* true while the sensor rail is off */
 static uint32_t s_hp;   /* half period, CPU cycles */
-static uint32_t s_q;    /* quarter period: SDA hold after SCL falls */
+static uint32_t s_q;    /* SDA change point after SCL falls (= quarter bit period) */
 
 static const char *s_names[PBUS_NUM_LANES] = {
     "A1", "A2", "A3", "B1", "B2", "B3", "C1", "C2", "C3"
@@ -193,7 +193,7 @@ void pbus_set_freq(uint32_t freq_hz)
     uint32_t cpu_hz = esp_rom_get_cpu_ticks_per_us() * 1000000u;
     s_freq = freq_hz;
     s_hp = cpu_hz / (2 * freq_hz);
-    s_q = s_hp / 4;
+    s_q = s_hp / 2;     /* SDA changes in the middle of SCL low (4 equal quarter slots per bit) */
 }
 
 uint32_t pbus_get_freq(void) { return s_freq; }

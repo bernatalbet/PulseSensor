@@ -319,8 +319,8 @@ static void cmd_motor(proto_io_t *io, int argc, char **argv)
         } else if (!strcasecmp(argv[2], "brake")) {
             err = motor_brake(m);
         } else if (parse_int(argv[2], &duty) && duty >= -100 && duty <= 100) {
-            if (argc >= 4 && (!parse_int(argv[3], &ms) || ms < 1 || ms > 5000)) {
-                ERR("arg", "ms 1..5000");
+            if (argc >= 4 && (!parse_int(argv[3], &ms) || ms < 1 || ms > 60000)) {
+                ERR("arg", "ms 1..60000");
                 return;
             }
             err = motor_jog(m, duty / 100.0f, (uint32_t)ms);
@@ -435,7 +435,7 @@ static void cmd_stream(proto_io_t *io, int argc, char **argv)
             ERR("stream", esp_err_to_name(err));
             return;
         }
-        OK("stream=1 rate_hz=%ld\n", SENSE_RATE_HZ / div);
+        OK("stream=1 rate_hz=%d div=%ld\n", sense_get_rate(), div);
         return;
     }
     OK("stream=%d\n", stream_active());
@@ -508,7 +508,7 @@ static void cmd_imu(proto_io_t *io, int argc, char **argv)
        r[3] * g, r[4] * g, r[5] * g);
 }
 
-/* sense | sense stats [reset] | sense press <1260|4060> <avg> | sense plane <shaft|plat> <xy|yz|xz>
+/* sense | sense stats [reset] | sense rate <hz> | sense press <1260|4060> <avg> | sense plane <shaft|plat> <off|xy|yz|xz>
  * sense magavg <0..5> | sense apply */
 static void cmd_sense(proto_io_t *io, int argc, char **argv)
 {
@@ -517,9 +517,19 @@ static void cmd_sense(proto_io_t *io, int argc, char **argv)
     if (argc >= 2 && !strcasecmp(argv[1], "stats")) {
         sense_stats_t st;
         sense_get_stats(&st, argc >= 3 && !strcasecmp(argv[2], "reset"));
-        OK("frames=%lu overruns=%lu last_us=%lu max_us=%lu q_drops=%lu period_us=%d\n",
-           (unsigned long)st.frames, (unsigned long)st.overruns, (unsigned long)st.last_us,
-           (unsigned long)st.max_us, (unsigned long)st.q_drops, SENSE_PERIOD_MS * 1000);
+        OK("frames=%lu slots=%lu missed_slots=%lu max_slot_us=%lu max_jitter_us=%lu q_drops=%lu slot_us=%d\n",
+           (unsigned long)st.frames, (unsigned long)st.slots, (unsigned long)st.missed_slots,
+           (unsigned long)st.max_slot_us, (unsigned long)st.max_jitter_us, (unsigned long)st.q_drops,
+           SENSE_SLOT_US);
+        return;
+    }
+    if (argc >= 3 && !strcasecmp(argv[1], "rate") && parse_int(argv[2], &v)) {
+        if (sense_set_rate((int)v) != ESP_OK) {
+            ERR("arg", "rate 25|50|100|200");
+            return;
+        }
+        sense_describe(b, sizeof(b));
+        OK("%s\n", b);
         return;
     }
     if (argc >= 4 && !strcasecmp(argv[1], "press") && parse_int(argv[2], &v) && parse_int(argv[3], &w)) {
@@ -531,7 +541,7 @@ static void cmd_sense(proto_io_t *io, int argc, char **argv)
     } else if (argc >= 3 && !strcasecmp(argv[1], "magavg") && parse_int(argv[2], &v)) {
         sense_set_mag_avg((uint8_t)v);
     } else if (argc >= 2 && strcasecmp(argv[1], "apply")) {
-        ERR("arg", "sense [stats [reset] | press <fs> <avg> | plane <shaft|plat> <xy|yz|xz> | magavg <0..5> | apply]");
+        ERR("arg", "sense [stats [reset] | rate <25|50|100|200> | press <fs> <avg> | plane <shaft|plat> <off|xy|yz|xz> | magavg <0..5> | apply]");
         return;
     }
     if (argc >= 2 && board_rail_is_on()) {
@@ -562,7 +572,7 @@ static const cmd_t s_cmds[] = {
     {"press",  cmd_press,  "read 9 pressures (hPa)"},
     {"mag",    cmd_mag,    "read 6 magnetic sensors (mT, angle)"},
     {"imu",    cmd_imu,    "read accelerometer / gyro"},
-    {"sense",  cmd_sense,  "[stats [reset] | press <fs> <avg> | plane <shaft|plat> <xy|yz|xz> | magavg <n> | apply]"},
+    {"sense",  cmd_sense,  "[stats [reset] | rate <hz> | press <fs> <avg> | plane <shaft|plat> <off|xy|yz|xz> | magavg <n> | apply]"},
     {"motor",  cmd_motor,  "[<A|B|C|all> coast|brake|<duty%> [ms]] (jog auto-brakes)"},
     {"bat",    cmd_bat,    "measure battery now"},
     {"chg",    cmd_chg,    "[on|off] charger enable (TS pin)"},
