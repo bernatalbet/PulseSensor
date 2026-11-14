@@ -7,8 +7,9 @@
  * holds. Must be the first thing app_main() does. Sensor rail stays OFF. */
 void board_early_init(void);
 
-/* Low-level rail switch only (VCC_EN). Use sys_rail_on/off in main for the full
- * sequence that also parks the I2C bus and motor inputs. */
+/* Low-level rail switch only (VCC_EN), returns immediately although the rail
+ * takes RAIL_RAMP_MS to come up. Use sys_rail_on/off in main for the full
+ * sequence that also waits, parks the I2C bus and the motor inputs. */
 void board_rail_set(bool on);
 bool board_rail_is_on(void);
 
@@ -18,6 +19,9 @@ bool board_accel_wu(void);
 /* BQ24040 TS pin: true = charging allowed (Hi-Z), false = inhibit (drive low). */
 void board_charge_enable(bool en);
 bool board_charge_is_enabled(void);
+
+/* BQ24040 CHG pin low: a charge cycle is in progress (only meaningful with USB). */
+bool board_charging(void);
 
 /* Human-readable wake / reset cause of this boot. */
 const char *board_wake_cause_str(void);

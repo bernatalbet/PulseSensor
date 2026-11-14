@@ -13,6 +13,13 @@
 #define PIN_BATT_GATE       5   /* Idle HIGH, negative pulse connects VBAT divider */
 #define PIN_BATT_ADC        6   /* ADC1_CH5, VBAT / 2 */
 #define PIN_BAT_CHG_EN      7   /* BQ24040 TS: Hi-Z = charge, LOW = inhibit */
+#define PIN_BAT_CHG         18  /* BQ24040 CHG, open-drain, LOW = charging */
+
+/* Sensor rail ramp: VCC_EN drives the P-MOS gate through 200k into 1 uF
+ * (tau = 200 ms), so the rail comes up slowly and the DC-DC never sees an
+ * inrush peak. Nothing may drive a switched-rail input high (SCL, motor
+ * inputs) before the rail is up. 2 tau -> gate ~0.4 V, V_GS ~ -2.7 V. */
+#define RAIL_RAMP_MS        400
 
 /* ---- IMU (hardware I2C) ---- */
 #define PIN_IMU_SDA         8
@@ -24,17 +31,29 @@
 #define LED_ACTIVE_HIGH     1
 
 /* ---- Motors (MCPWM), TMI8118: LL=coast, HH=brake ---- */
-#define PIN_M1_L            12  /* Branch A */
-#define PIN_M1_R            13
+#define PIN_M1_L            16  /* Branch A */
+#define PIN_M1_R            17
 #define PIN_M2_L            14  /* Branch B */
 #define PIN_M2_R            15
-#define PIN_M3_L            16  /* Branch C */
-#define PIN_M3_R            17
+#define PIN_M3_L            12  /* Branch C */
+#define PIN_M3_R            13
 
 /* ---- Parallel bit-banged I2C (all in GPIO bank 1: GPIO32..53) ----
- * Lane index 0..8 = A1,A2,A3,B1,B2,B3,C1,C2,C3 = GPIO34..42 (contiguous). */
+ * Lane index 0..8 = A1,A2,A3,B1,B2,B3,C1,C2,C3. The pins span GPIO34..42 but
+ * the order is permuted by the routing; pbus maps lanes <-> pad bits. */
 #define PIN_PBUS_SCL        33  /* push-pull + 200R series, shared by 15 sensors */
-#define PIN_PBUS_SDA_FIRST  34  /* lane 0 (A1) */
+#define PIN_SDA_A1          34
+#define PIN_SDA_A2          36
+#define PIN_SDA_A3          35
+#define PIN_SDA_B1          39
+#define PIN_SDA_B2          38
+#define PIN_SDA_B3          37
+#define PIN_SDA_C1          42
+#define PIN_SDA_C2          41
+#define PIN_SDA_C3          40
+#define PBUS_SDA_PINS       { PIN_SDA_A1, PIN_SDA_A2, PIN_SDA_A3, \
+                              PIN_SDA_B1, PIN_SDA_B2, PIN_SDA_B3, \
+                              PIN_SDA_C1, PIN_SDA_C2, PIN_SDA_C3 }
 #define PBUS_NUM_LANES      9
 
 /* Branches A, B, C (mapping to Cun/Guan/Chi set by the mechanical layout) */

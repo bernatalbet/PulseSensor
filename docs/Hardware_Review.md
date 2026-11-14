@@ -70,7 +70,9 @@ fail with it.
   **EXT0** (single pin, either level) for the other, or set the LSM6DSO INT to active-low
   (`H_LACTIVE`). Both work.
 
-## 2. 🟠 Charge status: use the charger's CHG pin
+## 2. ✔ Charge status: use the charger's CHG pin
+
+**Done in the final routing:** CHG → IO18 (firmware enables the internal pull-up).
 
 The LED behavior "red breathing below 4.1 V, green when charged" can't be done reliably
 with a voltage threshold. During charging the measured V_BAT is the charger output: it

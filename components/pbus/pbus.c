@@ -13,13 +13,31 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
-_Static_assert(PIN_PBUS_SCL >= 32 && PIN_PBUS_SDA_FIRST >= 32 &&
-               PIN_PBUS_SDA_FIRST + PBUS_NUM_LANES - 1 < 54,
+#define IN_BANK1(p)  ((p) >= 32 && (p) < 54)
+_Static_assert(IN_BANK1(PIN_PBUS_SCL) &&
+               IN_BANK1(PIN_SDA_A1) && IN_BANK1(PIN_SDA_A2) && IN_BANK1(PIN_SDA_A3) &&
+               IN_BANK1(PIN_SDA_B1) && IN_BANK1(PIN_SDA_B2) && IN_BANK1(PIN_SDA_B3) &&
+               IN_BANK1(PIN_SDA_C1) && IN_BANK1(PIN_SDA_C2) && IN_BANK1(PIN_SDA_C3),
                "pbus pins must all be in GPIO bank 1");
 
-#define SHIFT       (PIN_PBUS_SDA_FIRST - 32)
 #define SCL_BIT     (1u << (PIN_PBUS_SCL - 32))
-#define HW(l)       ((uint32_t)(l) << SHIFT)
+
+/* Lane i <-> bank-1 pad bit. The routing permutes the SDA order, so lane masks
+ * are translated once per transaction (outside the timed bit loops). */
+static const uint8_t s_sda_pin[PBUS_NUM_LANES] = PBUS_SDA_PINS;
+static uint32_t s_bit[PBUS_NUM_LANES];
+static uint32_t s_all_hw;
+
+static uint32_t hw_mask(pbus_lanes_t l)
+{
+    uint32_t m = 0;
+    for (int i = 0; i < PBUS_NUM_LANES; i++) {
+        if (l & (1u << i)) {
+            m |= s_bit[i];
+        }
+    }
+    return m;
+}
 
 #define SCL_HI()    (GPIO.out1_w1ts.val = SCL_BIT)
 #define SCL_LO()    (GPIO.out1_w1tc.val = SCL_BIT)
@@ -157,7 +175,7 @@ static void ones_lanes(pbus_lanes_t lanes, const pbus_buf_t *d, size_t idx, uint
         uint8_t byte = d->b[l][idx];
         for (int k = 0; k < 8; k++) {
             if (byte & (0x80 >> k)) {
-                ones[k] |= HW(1u << l);
+                ones[k] |= s_bit[l];
             }
         }
     }
@@ -169,7 +187,7 @@ static void decode(pbus_lanes_t lanes, const uint32_t samples[8], pbus_buf_t *ou
         if (!(lanes & (1u << l))) {
             continue;
         }
-        uint32_t bit = HW(1u << l);
+        uint32_t bit = s_bit[l];
         uint8_t v = 0;
         for (int k = 0; k < 8; k++) {
             v = (uint8_t)((v << 1) | ((samples[k] & bit) ? 1 : 0));
@@ -178,7 +196,16 @@ static void decode(pbus_lanes_t lanes, const uint32_t samples[8], pbus_buf_t *ou
     }
 }
 
-static inline pbus_lanes_t to_lanes(uint32_t hw) { return (pbus_lanes_t)((hw >> SHIFT) & PBUS_ALL); }
+static pbus_lanes_t to_lanes(uint32_t hw)
+{
+    pbus_lanes_t l = 0;
+    for (int i = 0; i < PBUS_NUM_LANES; i++) {
+        if (hw & s_bit[i]) {
+            l |= (pbus_lanes_t)(1u << i);
+        }
+    }
+    return l;
+}
 
 /* ---------------- public ---------------------------------------------------- */
 
@@ -223,20 +250,23 @@ esp_err_t pbus_init(uint32_t freq_hz)
 
     /* SDA lanes: hardware open-drain, input enabled, external 4k7 pull-ups. */
     uint64_t sda_mask = 0;
+    s_all_hw = 0;
     for (int l = 0; l < PBUS_NUM_LANES; l++) {
-        sda_mask |= 1ULL << (PIN_PBUS_SDA_FIRST + l);
+        s_bit[l] = 1u << (s_sda_pin[l] - 32);
+        s_all_hw |= s_bit[l];
+        sda_mask |= 1ULL << s_sda_pin[l];
     }
     c.pin_bit_mask = sda_mask;
     c.mode = GPIO_MODE_INPUT_OUTPUT_OD;
     ESP_ERROR_CHECK(gpio_config(&c));
-    SDA_REL(HW(PBUS_ALL));
+    SDA_REL(s_all_hw);
     return ESP_OK;
 }
 
 void pbus_park(void)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    SDA_REL(HW(PBUS_ALL));
+    SDA_REL(s_all_hw);
     SCL_LO();
     s_parked = true;
     xSemaphoreGive(s_lock);
@@ -245,7 +275,7 @@ void pbus_park(void)
 void pbus_idle(void)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    SDA_REL(HW(PBUS_ALL));
+    SDA_REL(s_all_hw);
     dly(s_hp);
     SCL_HI();
     s_parked = false;
@@ -254,7 +284,7 @@ void pbus_idle(void)
 
 void pbus_recover(void)
 {
-    uint32_t m = HW(PBUS_ALL);
+    uint32_t m = s_all_hw;
     if (s_parked) {
         return;
     }
@@ -273,7 +303,7 @@ void pbus_recover(void)
 
 pbus_lanes_t pbus_probe(pbus_lanes_t lanes, uint8_t addr7)
 {
-    uint32_t m = HW(lanes & PBUS_ALL), ones[8];
+    uint32_t m = hw_mask(lanes & PBUS_ALL), ones[8];
     if (s_parked) {
         return 0;
     }
@@ -293,7 +323,7 @@ static pbus_lanes_t write_common(pbus_lanes_t lanes, uint8_t addr7, uint8_t reg,
         return 0;
     }
     lanes &= PBUS_ALL;
-    uint32_t m = HW(lanes), ones[8];
+    uint32_t m = hw_mask(lanes), ones[8];
     xSemaphoreTake(s_lock, portMAX_DELAY);
     p_start(m);
     ones_same(m, (uint8_t)(addr7 << 1), ones);
@@ -332,7 +362,7 @@ pbus_lanes_t pbus_read(pbus_lanes_t lanes, uint8_t addr7, uint8_t reg,
         return 0;
     }
     lanes &= PBUS_ALL;
-    uint32_t m = HW(lanes), ones[8], samples[PBUS_MAX_XFER][8];
+    uint32_t m = hw_mask(lanes), ones[8], samples[PBUS_MAX_XFER][8];
     xSemaphoreTake(s_lock, portMAX_DELAY);
     p_start(m);
     ones_same(m, (uint8_t)(addr7 << 1), ones);

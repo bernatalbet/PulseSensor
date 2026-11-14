@@ -130,6 +130,11 @@ the other; the low time of the PWM is the drive time (slow decay into brake).
   P-MOS turn off again by itself.
 - `BATT_ADC` (IO6): V_BAT / 2 (10 k + 10 k, 10 nF).
 - Procedure, once per second: IO5 low → wait ~1 ms → ADC read → IO5 high.
+- **Gain calibration** (stored in NVS, `bat` shows `gain_ppm`): when BQ24040 `CHG` goes high
+  (charge terminated, USB still present, charging enabled, charged ≥ 2 min), the average of
+  the last 10 s of readings is taken as V_REG = 4.20 V (±1 %), provided they were flat (≤ 20 mV
+  spread). Error < 1 %: no change; 1–10 %: new gain; > 10 %: rejected. Manual: `bat cal <dmm_mv>`,
+  `bat cal reset`.
 
 ### 2.5 Accelerometer
 
@@ -144,26 +149,30 @@ the other; the low time of the PWM is the drive time (slow decay into brake).
 |------|----------------|----------------------------|-------|
 | 1    | ACCEL_WU       | In, RTC wake (EXT1, high)  | LSM6DSO INT |
 | 2    | USB_PRESENT    | In, RTC wake (EXT1, high)  | VBUS through a 10 k/10 k divider |
-| 4    | VCC_EN         | Out, **active low**        | Held HIGH in deep sleep |
+| 4    | VCC_EN         | Out, **active low**        | Held HIGH in deep sleep. Gate RC 200 k / 1 µF: rail ramps over ~400 ms |
 | 5    | BATT_GATE      | Out, idle HIGH             | Negative pulse to measure |
 | 6    | BATT_ADC       | ADC1_CH5                   | V_BAT / 2 |
 | 7    | BAT_CHG_EN     | Hi-Z (analog)              | Drive LOW to inhibit charge (TS) |
 | 8/9  | IMU_SDA/IMU_SCL| HW I²C                     | LSM6DSO only |
 | 10   | LED_G          | LEDC PWM                   | |
 | 11   | LED_R          | LEDC PWM                   | |
-| 12/13| M1_PWM_L/R     | PWM 20 kHz                 | Branch A motor |
+| 12/13| M3_PWM_L/R     | PWM 20 kHz                 | Branch C motor |
 | 14/15| M2_PWM_L/R     | PWM 20 kHz                 | Branch B motor |
-| 16/17| M3_PWM_L/R     | PWM 20 kHz                 | Branch C motor |
+| 16/17| M1_PWM_L/R     | PWM 20 kHz                 | Branch A motor |
+| 18   | BAT_CHG        | In, internal pull-up       | BQ24040 CHG, low = charging |
 | 19/20| USB D−/D+      | USB-Serial-JTAG            | Module pins 23/24: flash, debug, console |
-| 33   | I2C_SCL        | Push-pull out              | Shared by all 15 sensors |
-| 34–36| I2C_SDA_A1..A3 | Open-drain                 | Branch A |
-| 37–39| I2C_SDA_B1..B3 | Open-drain                 | Branch B |
-| 40–42| I2C_SDA_C1..C3 | Open-drain                 | Branch C |
+| 33   | I2C_SCL_G      | Push-pull out              | Shared by all 15 sensors (200 Ω series) |
+| 34/36/35 | I2C_SDA_A1/A2/A3 | Open-drain           | Branch A |
+| 39/38/37 | I2C_SDA_B1/B2/B3 | Open-drain           | Branch B |
+| 42/41/40 | I2C_SDA_C1/C2/C3 | Open-drain           | Branch C |
 | 43/44| TXD0/RXD0      | Unused                     | Module pins 39/40 |
 
 **Power-domain rule:** while the sensor rail is off (VCC_EN high), SCL (IO33) and all 6
 motor inputs must be **low or Hi-Z**, so the unpowered parts are not back-powered through
 their ESD diodes. The SDA lines are safe because their pull-ups sit on the switched rail.
+The P-MOS gate is slowed by a 200 kΩ / 1 µF RC (τ = 200 ms) so the 10 µF rail capacitors
+charge gently. Firmware therefore waits `RAIL_RAMP_MS` (400 ms ≈ 2τ) after pulling VCC_EN
+low before it releases SCL high or enables the motor drivers.
 
 ---
 
@@ -190,8 +199,8 @@ their ESD diodes. The SDA lines are safe because their pull-ups sit on the switc
 
 | Condition                                   | LED |
 |---------------------------------------------|-----|
-| USB present, charging (V_BAT < 4.1 V)       | Red breathing |
-| USB present, charged                        | Green breathing |
+| USB present, charging (CHG low)             | Red breathing |
+| USB present, charged (CHG high)             | Green breathing |
 | USB absent: ON, no host                     | Green steady |
 | USB absent: host connected, not streaming   | Green blinking |
 | USB absent: host connected, streaming       | Green flashing |

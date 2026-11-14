@@ -62,7 +62,8 @@ static void cfg_input(uint64_t mask)
 
 void board_early_init(void)
 {
-    /* 1. Sensor rail OFF first (ext. pull-up already keeps it off during reset). */
+    /* 1. Sensor rail OFF first (ext. 200k pull-up and the gate-source 1 uF
+     *    already keep it off through power-up and reset). */
     cfg_output(PIN_VCC_EN, 1);
     s_rail_on = false;
 
@@ -89,12 +90,25 @@ void board_early_init(void)
     gpio_set_pull_mode(PIN_BAT_CHG_EN, GPIO_FLOATING);
     s_charge_en = true;
 
-    /* 5. Release the global deep-sleep hold for digital pads. */
+    /* 5. Charger CHG (open-drain, low = charging). Internal pull-up: it only
+     *    draws current while the charger is active, i.e. from VBUS. */
+    gpio_config_t chg = {
+        .pin_bit_mask = 1ULL << PIN_BAT_CHG,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&chg);
+
+    /* 6. Release the global deep-sleep hold for digital pads. */
     gpio_deep_sleep_hold_dis();
 }
 
 void board_rail_set(bool on)
 {
+    /* The gate RC makes the rail ramp over ~RAIL_RAMP_MS (both directions):
+     * callers must wait before driving switched-rail inputs high. */
     gpio_set_level(PIN_VCC_EN, on ? 0 : 1);
     s_rail_on = on;
     ESP_LOGI(TAG, "sensor rail %s", on ? "ON" : "OFF");
@@ -119,6 +133,8 @@ void board_charge_enable(bool en)
 }
 
 bool board_charge_is_enabled(void) { return s_charge_en; }
+
+bool board_charging(void) { return gpio_get_level(PIN_BAT_CHG) == 0; }
 
 const char *board_wake_cause_str(void)
 {

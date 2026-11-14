@@ -1,6 +1,7 @@
 #include "sys.h"
 
 #include "board_power.h"
+#include "board_pins.h"
 #include "battery.h"
 #include "leds.h"
 #include "motor.h"
@@ -22,10 +23,16 @@
 static const char *TAG = "sys";
 
 /* Thresholds from docs/System.md */
-#define VBAT_FULL_MV        4100
 #define VBAT_LOW_MV         3500
 #define VBAT_SHUTDOWN_MV    3300    /* buck near dropout: shut down */
 #define SHUTDOWN_SECONDS    10      /* consecutive low readings */
+
+/* Battery auto-calibration at charge termination (CHG low -> high). While CHG
+ * is low the last readings are kept; at termination the charger was in its CV
+ * phase, so they read the regulation voltage (current ~ I_TERM, tiny drop). */
+#define CAL_WIN_S           10      /* readings averaged before the edge */
+#define CAL_MAX_SPREAD_MV   20      /* CV phase: flat */
+#define CAL_MIN_CHARGE_S    120     /* ignore short charge blips */
 
 static volatile int s_vbat_mv;
 static volatile bool s_led_auto = true;
@@ -40,7 +47,7 @@ void sys_rail_on(void)
     }
     pbus_park();                    /* SCL low while the rail ramps */
     board_rail_set(true);
-    vTaskDelay(pdMS_TO_TICKS(5));
+    vTaskDelay(pdMS_TO_TICKS(RAIL_RAMP_MS));  /* slow P-MOS turn-on (gate RC) */
     pbus_idle();                    /* SCL high, SDA released */
     vTaskDelay(pdMS_TO_TICKS(20));  /* LPS28DFW / TMAG5273 boot time */
     pbus_recover();
@@ -83,7 +90,7 @@ int sys_seconds_to_sleep(void)
 }
 
 /* LED table (docs/System.md):
- *   USB present, charging (VBAT < 4.1 V)        red breathing
+ *   USB present, charging (BQ24040 CHG low)     red breathing
  *   USB present, charged, no host               green breathing
  *   otherwise: no host = steady, host = blink, streaming = flash;
  *              green, or red when VBAT < 3.5 V (USB absent) */
@@ -93,7 +100,7 @@ static void update_leds(void)
     bool usb = board_usb_present();
     bool host = sys_host_connected();
     bool streaming = stream_active();
-    if (usb && v > 0 && v < VBAT_FULL_MV) {
+    if (usb && board_charging()) {
         leds_set(LED_G, LED_OFF, 0);
         leds_set(LED_R, LED_BREATH, 60);
         return;
@@ -107,6 +114,50 @@ static void update_leds(void)
     bool low = !usb && v > 0 && v < VBAT_LOW_MV;
     leds_set(low ? LED_R : LED_G, p, 40);
     leds_set(low ? LED_G : LED_R, LED_OFF, 0);
+}
+
+/* Called once per second with a fresh reading. */
+static void cal_track(int mv, bool usb)
+{
+    static int hist[CAL_WIN_S], n, charge_s, pending_avg;
+    static bool was_charging, pending;
+
+    bool en = board_charge_is_enabled();
+    bool charging = usb && en && board_charging();
+
+    /* Confirm on the next tick that USB and charge-enable are still there:
+     * unplugging or our own TS inhibit also releases CHG. */
+    if (pending) {
+        pending = false;
+        if (usb && en && !charging) {
+            battery_calibrate(pending_avg, BATT_VREG_MV, true);
+        }
+    }
+    if (charging) {
+        if (mv > 0) {
+            hist[n % CAL_WIN_S] = mv;
+            n++;
+        }
+        charge_s++;
+    } else {
+        if (was_charging && usb && en && charge_s >= CAL_MIN_CHARGE_S && n >= CAL_WIN_S) {
+            int lo = hist[0], hi = hist[0], sum = 0;
+            for (int i = 0; i < CAL_WIN_S; i++) {
+                lo = hist[i] < lo ? hist[i] : lo;
+                hi = hist[i] > hi ? hist[i] : hi;
+                sum += hist[i];
+            }
+            if (hi - lo <= CAL_MAX_SPREAD_MV) {
+                pending_avg = (sum + CAL_WIN_S / 2) / CAL_WIN_S;
+                pending = true;
+            } else {
+                ESP_LOGW(TAG, "charge done but VBAT not flat (%d..%d mV): no cal", lo, hi);
+            }
+        }
+        n = 0;
+        charge_s = 0;
+    }
+    was_charging = charging;
 }
 
 static void sys_task(void *arg)
@@ -125,6 +176,7 @@ static void sys_task(void *arg)
         }
 
         bool usb = board_usb_present();
+        cal_track(mv, usb);
         if (usb || sys_host_connected() || stream_active()) {
             s_active_us = esp_timer_get_time();
         }

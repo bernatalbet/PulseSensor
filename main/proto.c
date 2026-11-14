@@ -89,10 +89,10 @@ static void cmd_ver(proto_io_t *io, int argc, char **argv)
 
 static void cmd_status(proto_io_t *io, int argc, char **argv)
 {
-    OK("usb=%d accel_wu=%d rail=%d chg_en=%d vbat_mv=%d imu=0x%02X pbus_hz=%lu "
+    OK("usb=%d accel_wu=%d rail=%d chg_en=%d charging=%d vbat_mv=%d imu=0x%02X pbus_hz=%lu "
        "wake=%s reset=%s uptime_ms=%lld\n",
        board_usb_present(), board_accel_wu(), board_rail_is_on(), board_charge_is_enabled(),
-       sys_vbat_mv(), imu_addr(), (unsigned long)pbus_get_freq(), board_wake_cause_str(),
+       board_charging(), sys_vbat_mv(), imu_addr(), (unsigned long)pbus_get_freq(), board_wake_cause_str(),
        board_reset_reason_str(), esp_timer_get_time() / 1000);
 }
 
@@ -341,13 +341,31 @@ static void cmd_motor(proto_io_t *io, int argc, char **argv)
 
 static void cmd_bat(proto_io_t *io, int argc, char **argv)
 {
+    if (argc >= 2 && !strcasecmp(argv[1], "cal")) {
+        long ref = 0;
+        int meas = 0;
+        if (argc >= 3 && !strcasecmp(argv[2], "reset")) {
+            battery_cal_reset();
+        } else if (argc < 3 || !parse_int(argv[2], &ref) || ref < 3000 || ref > 4400) {
+            ERR("arg", "bat cal <dmm_mv 3000..4400> | bat cal reset");
+            return;
+        } else if (battery_read_mv(&meas, NULL) != ESP_OK ||
+                   battery_calibrate(meas, (int)ref, false) != ESP_OK) {
+            ERR("cal", "rejected (error > 10 %)");
+            return;
+        }
+        OK("gain_ppm=%ld\n", (long)battery_gain_ppm());
+        return;
+    }
     int mv = 0, raw = 0;
     esp_err_t err = battery_read_mv(&mv, &raw);
     if (err != ESP_OK) {
         ERR("adc", esp_err_to_name(err));
         return;
     }
-    OK("vbat_mv=%d raw=%d usb=%d chg_en=%d\n", mv, raw, board_usb_present(), board_charge_is_enabled());
+    OK("vbat_mv=%d raw=%d usb=%d chg_en=%d charging=%d gain_ppm=%ld\n", mv, raw,
+       board_usb_present(), board_charge_is_enabled(), board_charging(),
+       (long)battery_gain_ppm());
 }
 
 static void cmd_chg(proto_io_t *io, int argc, char **argv)
@@ -814,7 +832,7 @@ static const cmd_t s_cmds[] = {
     {"cal",    cmd_cal,    "<A|B|C> show|clear|shaft ..|lut ..|plat ..|tab ..|force ..|fp ..|fs ..|commit (calibration upload)"},
     {"ping",   cmd_ping,   "host keep-alive (control watchdog)"},
     {"motor",  cmd_motor,  "[<A|B|C|all> coast|brake|<duty%> [ms]] (jog auto-brakes)"},
-    {"bat",    cmd_bat,    "measure battery now"},
+    {"bat",    cmd_bat,    "[cal <dmm_mv>|cal reset] measure battery / calibrate"},
     {"chg",    cmd_chg,    "[on|off] charger enable (TS pin)"},
     {"led",    cmd_led,    "auto | <g|r> <off|on|blink|flash|breath> [0..100]"},
     {"gpio",   cmd_gpio,   "<n> read pin level"},
