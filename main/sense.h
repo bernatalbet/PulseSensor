@@ -1,17 +1,19 @@
 /*
- * Slot-scheduled sampling engine (core 1).
+ * Fixed-rate sampling engine (core 1), 200 Hz.
  *
- * A hardware timer (GPTimer) ticks every SENSE_SLOT_US. A pressure frame is
- * N slots long (N = 200 Hz / pressure rate). Inside every slot the order is fixed:
+ * A hardware timer (GPTimer) ticks every SENSE_SLOT_US. Every slot does the same
+ * work in the same order, so bus activity is constant and reproducible:
  *
- *   slot 0      : 1. pressure one-shot TRIGGER (broadcast, all 9 at once)
- *                 <- first action after the timer edge: frame period = timer period
- *   every slot  : 2. TMAG5273 x6 (motor feedback, 200 Hz)
- *   slot 0      : 3. LSM6DSO
- *   slot N-1    : 4. pressure READ (conversion of this frame) -> frame published
+ *   1. pressure READ    (9 x LPS28DFW, conversion started in the previous slot)
+ *   2. pressure TRIGGER (one broadcast write, all 9 at once; constant offset from
+ *                        the timer edge because step 1 has a fixed duration)
+ *   3. 6 x TMAG5273     (shaft + platform of every branch)
+ *   4. LSM6DSO          (hardware I2C)
+ *   5. control loop callback, then the frame is published
  *
- * With N = 1 (200 Hz) the read is moved to the start of the slot, before the
- * trigger, so the pressure in a frame is from the previous trigger (p_delay = 1).
+ * Frame timestamp t_us = trigger instant of the pressure it carries. Magnetic and IMU
+ * data are read ~1.2 ms after the *next* trigger (m_t_us). Lower rates: decimate on
+ * the host (with filtering).
  */
 #pragma once
 #include <stdbool.h>
@@ -23,16 +25,21 @@
 #include "tmag5273.h"
 
 #define SENSE_SLOT_US       5000
-#define SENSE_SLOT_HZ       (1000000 / SENSE_SLOT_US)      /* 200 Hz magnetic / control rate */
+#define SENSE_SLOT_HZ       (1000000 / SENSE_SLOT_US)      /* 200 Hz, everything */
 
-/* TMAG lanes: position 1 = shaft, position 2 = platform */
+/* TMAG lanes (board routing). Lane of branch b = b * 3 + index.
+ *   shaft TMAG    : SDA1 (with pressure sensor 1, on the arm PCB)
+ *   platform TMAG : SDA3 (with pressure sensor 3; the TMAG is on the main PCB) */
+#define SENSE_SHAFT_IDX     0
+#define SENSE_PLAT_IDX      2
 #define SENSE_SHAFT_LANES   PBUS_POS1
-#define SENSE_PLAT_LANES    PBUS_POS2
-#define SENSE_TMAG_LANES    (PBUS_POS1 | PBUS_POS2)
+#define SENSE_PLAT_LANES    PBUS_POS3
+#define SENSE_TMAG_LANES    (SENSE_SHAFT_LANES | SENSE_PLAT_LANES)
 
 typedef struct {
     uint32_t seq;
     int64_t  t_us;                       /* pressure trigger instant */
+    int64_t  m_t_us;                     /* magnetic read instant */
     int32_t  p[PBUS_NUM_LANES];          /* raw, see lps28_lsb_per_hpa() */
     int16_t  pt[PBUS_NUM_LANES];         /* 0.01 degC */
     int16_t  imu[6];                     /* ax ay az gx gy gz raw */
@@ -42,16 +49,17 @@ typedef struct {
     uint16_t p_stale;                    /* lanes without fresh data (P_DA = 0) */
     uint16_t m_nack;
     uint8_t  imu_err;
+    /* control telemetry, filled by the slot callback */
+    int16_t  x_shaft[3];                 /* cord position from shaft, 0.01 mm (INT16_MIN = n/a) */
+    int16_t  x_plat[3];                  /* platform position, 0.01 mm (INT16_MIN = n/a) */
+    int16_t  force[3];                   /* force estimate, 0.01 N (INT16_MIN = n/a) */
+    int8_t   duty[3];                    /* motor duty, % */
+    uint8_t  mode[3];
+    uint8_t  fault[3];
 } sense_sample_t;
 
-/* Magnetic data of one slot (200 Hz), for the motor control loop. */
-typedef struct {
-    int64_t  t_us;
-    int16_t  mag[PBUS_NUM_LANES][3];
-    uint16_t ang[PBUS_NUM_LANES];
-    uint16_t m_nack;
-} sense_mag_t;
-typedef void (*sense_mag_cb_t)(const sense_mag_t *m);
+/* Called in the sense task every slot with the fresh frame (may fill the ctrl fields). */
+typedef void (*sense_slot_cb_t)(sense_sample_t *s);
 
 typedef struct {
     uint32_t frames;
@@ -72,13 +80,10 @@ bool      sense_running(void);
 esp_err_t sense_get(sense_sample_t *out);
 
 void      sense_subscribe(QueueHandle_t q);          /* frames, NULL to unsubscribe */
-void      sense_set_mag_cb(sense_mag_cb_t cb);       /* called in the sense task, every slot */
+void      sense_set_slot_cb(sense_slot_cb_t cb);
 void      sense_get_stats(sense_stats_t *st, bool reset);
 
 /* Settings */
-esp_err_t sense_set_rate(int hz);                    /* 25, 50, 100, 200 (default 50) */
-int       sense_get_rate(void);
-int       sense_p_delay_frames(void);
 void      sense_set_press(int fs_hpa, int avg);      /* fs 1260|4060, avg 4..512 */
 void      sense_set_plane(bool platform, tmag_plane_t p);
 void      sense_set_mag_avg(uint8_t conv_avg);       /* 0..5 = 1x..32x */

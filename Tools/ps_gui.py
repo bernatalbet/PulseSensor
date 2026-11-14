@@ -8,8 +8,11 @@ from __future__ import annotations
 
 import csv
 import json
+import os
+import queue
 import sys
 import threading
+import time
 from collections import deque
 
 import numpy as np
@@ -17,11 +20,13 @@ import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
 from pulsesensor import Device, calib, calrun
-from pulsesensor.link import ESPRESSIF_VID
+from pulsesensor.link import DEFAULT_HOST, ESPRESSIF_VID
 
 import serial.tools.list_ports
 
 LANES = [f"{b}{i}" for b in "ABC" for i in (1, 2, 3)]
+MODES = {0: "idle", 1: "pos", 2: "press", 3: "RETENSION", 4: "RELIEF"}
+FAULTS = ["slack", "breakaway", "stall", "overpress", "nocal", "sensor", "range", "wdt"]
 BRANCHES = "ABC"
 PEN = ["#e6550d", "#3182bd", "#31a354"]
 pg.setConfigOptions(antialias=True)
@@ -32,6 +37,7 @@ class Bridge(QtCore.QObject):
     reply = QtCore.Signal(object, object, str, bool)    # callback, Reply | Exception, cmd, quiet
     cal_log = QtCore.Signal(str)
     cal_done = QtCore.Signal(str, object, str)          # kind, result | None, saved path
+    ask = QtCore.Signal(str)                            # worker asks the user for a scale reading
 
 
 def moving_avg_remove(y: np.ndarray, n: int) -> np.ndarray:
@@ -50,7 +56,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.dev: Device | None = None
         self.pending: deque = deque()
         self.streaming = False
-        self.rate = 50
+        self.rate = 200                 # fixed sampling rate of the device
         self.flagged = 0
         self.last_flags = 0
         self.rec_file = None
@@ -59,6 +65,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.bridge.reply.connect(self._on_reply)
         self.bridge.cal_log.connect(lambda t: self.cal_log.appendPlainText(t))
         self.bridge.cal_done.connect(self._cal_finished)
+        self.bridge.ask.connect(self._ask_force)
+        self.answers: queue.Queue = queue.Queue()
         self.coll = calrun.Collector()
         self.cal_stop = threading.Event()
         self.cal_thread = None
@@ -74,7 +82,9 @@ class MainWindow(QtWidgets.QMainWindow):
     def _alloc(self, window_s: float):
         n = max(10, int(self.rate * window_s))
         keys = ["t"] + LANES + [f"{b}{r}_{a}" for b in BRANCHES for r in "sp" for a in "xyz"] \
-            + [f"{b}s_ang" for b in BRANCHES] + ["ax", "ay", "az", "gx", "gy", "gz"]
+            + [f"{b}s_ang" for b in BRANCHES] + ["ax", "ay", "az", "gx", "gy", "gz"] \
+            + [f"{b}_{k}" for b in BRANCHES for k in ("xs", "xp", "duty", "pm", "f")]
+        self.ctrl_state = {b: (0, 0) for b in BRANCHES}           # latest (mode, fault)
         self.buf = {k: deque(maxlen=n) for k in keys}
 
     def _ingest(self, s):
@@ -97,6 +107,19 @@ class MainWindow(QtWidgets.QMainWindow):
             b[k].append(s[k] * ka)
         for k in ("gx", "gy", "gz"):
             b[k].append(s[k] * kg)
+        for br in BRANCHES:
+            if f"{br}_xs" in s:
+                xs, xp = s[f"{br}_xs"], s[f"{br}_xp"]
+                b[f"{br}_xs"].append(np.nan if xs == -32768 else xs / 100.0)
+                b[f"{br}_xp"].append(np.nan if xp == -32768 else xp / 100.0)
+                b[f"{br}_duty"].append(s[f"{br}_duty"])
+                fv = s.get(f"{br}_f", -32768)
+                b[f"{br}_f"].append(np.nan if fv == -32768 else fv / 100.0)
+                self.ctrl_state[br] = (s[f"{br}_mode"], s[f"{br}_fault"])
+            else:
+                for k in ("xs", "xp", "duty", "f"):
+                    b[f"{br}_{k}"].append(np.nan)
+            b[f"{br}_pm"].append(sum(s[f"p{br}{i}"] for i in (1, 2, 3)) / 3 / kp)
         if s.flags:
             self.flagged += 1
             self.last_flags = s.flags
@@ -108,7 +131,8 @@ class MainWindow(QtWidgets.QMainWindow):
         # --- toolbar
         tb = self.addToolBar("main")
         tb.setMovable(False)
-        self.port_cb = QtWidgets.QComboBox(minimumWidth=110)
+        self.port_cb = QtWidgets.QComboBox(minimumWidth=230, editable=True)
+        self.port_cb.setToolTip("COM port, or tcp://host:3333 for WiFi (wifi set <ssid> <pass> first)")
         tb.addWidget(self.port_cb)
         tb.addAction("↻", self._refresh_ports)
         self.btn_conn = QtWidgets.QPushButton("Connect", clicked=self._toggle_connect)
@@ -118,13 +142,7 @@ class MainWindow(QtWidgets.QMainWindow):
         tb.addWidget(self.btn_rail)
         self.btn_stream = QtWidgets.QPushButton("Start stream", checkable=True, toggled=self._toggle_stream)
         tb.addWidget(self.btn_stream)
-        tb.addWidget(QtWidgets.QLabel("  Rate "))
-        self.rate_cb = QtWidgets.QComboBox()
-        self.rate_cb.addItems(["25", "50", "100", "200"])
-        self.rate_cb.setCurrentText("50")
-        self.rate_cb.currentTextChanged.connect(self._set_rate)
-        tb.addWidget(self.rate_cb)
-        tb.addWidget(QtWidgets.QLabel(" Hz   Window "))
+        tb.addWidget(QtWidgets.QLabel("  200 Hz fixed   Window "))
         self.win_sb = QtWidgets.QDoubleSpinBox(minimum=2, maximum=120, value=10, suffix=" s")
         self.win_sb.valueChanged.connect(lambda v: self._alloc(v))
         tb.addWidget(self.win_sb)
@@ -140,6 +158,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # --- left: controls
         ctl = QtWidgets.QWidget()
         cl = QtWidgets.QVBoxLayout(ctl)
+        cl.addWidget(self._ctrl_box())
         cl.addWidget(self._sensor_box())
         cl.addWidget(self._motor_box())
         cl.addWidget(self._diag_box())
@@ -159,6 +178,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tabs.addTab(self._matrix_tab(), "Pulse matrix")
         self.tabs.addTab(self._mag_tab(), "Magnetic")
         self.tabs.addTab(self._imu_tab(), "IMU")
+        self.ctrl_w = self._ctrl_tab()
+        self.tabs.addTab(self.ctrl_w, "Control")
+        self.tabs.addTab(self._sweep_tab(), "Pulse sweep")
         self.tabs.addTab(self._calib_tab(), "Calibration")
         self.console_w = self._console_tab()
         self.tabs.addTab(self.console_w, "Console")
@@ -170,8 +192,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.fs_cb.addItems(["4060", "1260"])
         f.addRow("Pressure range (hPa)", self.fs_cb)
         self.avg_cb = QtWidgets.QComboBox()
-        self.avg_cb.addItems(["4", "8", "16", "32", "64", "128"])
-        self.avg_cb.setCurrentText("16")
+        self.avg_cb.addItems(["4", "8", "16", "32"])     # conversion must end within the 5 ms slot
+        self.avg_cb.setCurrentText("8")
         f.addRow("Pressure averaging", self.avg_cb)
         self.plane_cb = QtWidgets.QComboBox()
         self.plane_cb.addItems(["xz", "xy", "yz", "off"])
@@ -183,8 +205,47 @@ class MainWindow(QtWidgets.QMainWindow):
         f.addRow(QtWidgets.QPushButton("Apply", clicked=self._apply_sensors))
         return g
 
+    def _ctrl_box(self):
+        g = QtWidgets.QGroupBox("Control (needs calibration + stream)")
+        grid = QtWidgets.QGridLayout(g)
+        self.c_pos, self.c_press, self.c_lbl = {}, {}, {}
+        for r, b in enumerate(BRANCHES):
+            lbl = QtWidgets.QLabel(f"{b}: -")
+            lbl.setMinimumWidth(60)
+            self.c_lbl[b] = lbl
+            grid.addWidget(lbl, 2 * r, 0, 1, 5)
+            pos = QtWidgets.QDoubleSpinBox(minimum=0, maximum=8, value=1.0, singleStep=0.1, decimals=2, suffix=" mm")
+            prs = QtWidgets.QDoubleSpinBox(minimum=0, maximum=1000, value=50, singleStep=5, decimals=0, suffix=" hPa")
+            frc = QtWidgets.QDoubleSpinBox(minimum=0, maximum=20, value=1.0, singleStep=0.1, decimals=2, suffix=" N")
+            self.c_pos[b], self.c_press[b] = pos, prs
+            self.c_force = getattr(self, "c_force", {})
+            self.c_force[b] = frc
+            grid.addWidget(pos, 2 * r + 1, 0)
+            grid.addWidget(QtWidgets.QPushButton("Pos", clicked=lambda _=0, b=b: self.cmd(
+                f"ctrl {b} pos {self.c_pos[b].value():.3f}")), 2 * r + 1, 1)
+            grid.addWidget(prs, 2 * r + 1, 2)
+            grid.addWidget(QtWidgets.QPushButton("Press", clicked=lambda _=0, b=b: self.cmd(
+                f"ctrl {b} press {self.c_press[b].value():.1f}")), 2 * r + 1, 3)
+            row = QtWidgets.QHBoxLayout()
+            row.addWidget(frc)
+            row.addWidget(QtWidgets.QPushButton("Force", clicked=lambda _=0, b=b: self.cmd(
+                f"ctrl {b} force {self.c_force[b].value():.2f}")))
+            row.addWidget(QtWidgets.QPushButton("Idle", clicked=lambda _=0, b=b: self.cmd(f"ctrl {b} idle")))
+            row.addWidget(QtWidgets.QPushButton("Clear", clicked=lambda _=0, b=b: self.cmd(f"ctrl {b} clear")))
+            grid.addLayout(row, 2 * r + 1, 4)
+        btn_all = QtWidgets.QPushButton("ALL IDLE", clicked=lambda: self.cmd("ctrl all idle"))
+        btn_all.setStyleSheet("font-weight: bold; color: #c00")
+        grid.addWidget(btn_all, 6, 0, 1, 2)
+        grid.addWidget(QtWidgets.QPushButton("Zero pressure", clicked=lambda: self.cmd("ctrl zero")), 6, 2, 1, 2)
+        self.chk_guard = QtWidgets.QCheckBox("Guards", checked=True,
+                                             toggled=lambda on: self.cmd(f"ctrl guard {'on' if on else 'off'}"))
+        grid.addWidget(self.chk_guard, 6, 4)
+        grid.addWidget(QtWidgets.QPushButton("Status / params", clicked=lambda: (
+            self.cmd("ctrl"), self.cmd("ctrl params"), self.tabs.setCurrentWidget(self.console_w))), 7, 0, 1, 5)
+        return g
+
     def _motor_box(self):
-        g = QtWidgets.QGroupBox("Motors (jog auto-brakes)")
+        g = QtWidgets.QGroupBox("Manual motors (jog auto-brakes; takes the motor from control)")
         grid = QtWidgets.QGridLayout(g)
         self.m_duty, self.m_ms = {}, {}
         for r, b in enumerate(BRANCHES):
@@ -265,6 +326,22 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.m_curves[f"{b}p_{a}"] = p.plot(pen=PEN[i], name=a)
         return gl
 
+    def _ctrl_tab(self):
+        gl = pg.GraphicsLayoutWidget()
+        self.k_curves = {}
+        for r, b in enumerate(BRANCHES):
+            p = gl.addPlot(row=r, col=0, title=f"{b}: cord from shaft / platform position (mm)")
+            p.addLegend(offset=(5, 5))
+            self.k_curves[f"{b}_xs"] = p.plot(pen=pg.mkPen(PEN[0], width=1.5), name="x_shaft")
+            self.k_curves[f"{b}_xp"] = p.plot(pen=pg.mkPen(PEN[1], width=1.5), name="x_plat")
+            q = gl.addPlot(row=r, col=1, title=f"{b}: duty (%)")
+            self.k_curves[f"{b}_duty"] = q.plot(pen=PEN[2])
+            m = gl.addPlot(row=r, col=2, title=f"{b}: mean pressure (hPa)")
+            self.k_curves[f"{b}_pm"] = m.plot(pen=PEN[0])
+            fo = gl.addPlot(row=r, col=3, title=f"{b}: force estimate (N)")
+            self.k_curves[f"{b}_f"] = fo.plot(pen=PEN[1])
+        return gl
+
     def _imu_tab(self):
         gl = pg.GraphicsLayoutWidget()
         self.i_curves = {}
@@ -342,12 +419,15 @@ class MainWindow(QtWidgets.QMainWindow):
         ports = sorted(serial.tools.list_ports.comports(), key=lambda p: p.vid != ESPRESSIF_VID)
         for p in ports:
             self.port_cb.addItem(f"{p.device}" + (" (ESP32)" if p.vid == ESPRESSIF_VID else ""), p.device)
+        self.port_cb.addItem(DEFAULT_HOST, DEFAULT_HOST)
 
     def _toggle_connect(self):
         if self.dev:
             self._disconnect()
             return
-        port = self.port_cb.currentData()
+        txt = self.port_cb.currentText().strip()
+        idx = self.port_cb.findText(txt)
+        port = self.port_cb.itemData(idx) if idx >= 0 and self.port_cb.itemData(idx) else txt.split(" ")[0]
         try:
             self.dev = Device(port)
         except Exception as e:      # noqa: BLE001
@@ -358,7 +438,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.dev.on_async = lambda ln: self.bridge.reply.emit(None, _AsyncLine(ln), "", False)
         self.btn_conn.setText("Disconnect")
         self.cmd("ver")
-        self.cmd(f"sense rate {self.rate_cb.currentText()}", quiet=True)
         self._poll_status()
 
     def _disconnect(self):
@@ -396,7 +475,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.btn_stream.setChecked(False)
             return
         self.streaming = True
-        self.rate = int(self.dev.scale.get("rate_hz", self.rate_cb.currentText()))
+        self.rate = int(self.dev.scale.get("rate_hz", 200))
         self._alloc(self.win_sb.value())
         self.flagged = 0
         if not self.btn_rail.isChecked():
@@ -404,12 +483,6 @@ class MainWindow(QtWidgets.QMainWindow):
             self.btn_rail.setChecked(True)
             self.btn_rail.setText("Rail OFF")
             self.btn_rail.blockSignals(False)
-
-    def _set_rate(self, txt):
-        def done(r):
-            if r.ok and self.streaming:
-                self.cmd("stream on", cb=self._stream_started)   # resend header, new buffers
-        self.cmd(f"sense rate {txt}", cb=done)
 
     def _apply_sensors(self):
         self.cmd(f"sense press {self.fs_cb.currentText()} {self.avg_cb.currentText()}")
@@ -459,6 +532,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.btn_rail.setText("Rail OFF" if rail else "Rail ON")
                 self.btn_rail.blockSignals(False)
         self.cmd("status", cb=show, quiet=True, timeout=2)
+        self.cmd("ping", quiet=True, timeout=2)
 
     # ------------------------------------------------------------------ plotting
     def _update_plots(self):
@@ -495,10 +569,22 @@ class MainWindow(QtWidgets.QMainWindow):
         elif tab == 2:
             for k, c in self.m_curves.items():
                 c.setData(t, np.fromiter(b[k], float))
+        elif self.tabs.widget(tab) is self.ctrl_w:
+            for k, c in self.k_curves.items():
+                c.setData(t, np.fromiter(b[k], float))
         elif tab == 3:
             for k, c in self.i_curves.items():
                 c.setData(t, np.fromiter(b[k], float))
         self.lbl_flags.setText(f"flagged frames: {self.flagged}  last flags: 0x{self.last_flags:x}")
+        for br in BRANCHES:
+            mode, fault = self.ctrl_state[br]
+            xs = b[f"{br}_xs"][-1] if b[f"{br}_xs"] else np.nan
+            xp = b[f"{br}_xp"][-1] if b[f"{br}_xp"] else np.nan
+            txt = f"{br}: {MODES.get(mode, mode)}  xs {xs:.2f}  xp {xp:.2f}  diff {xp - xs:+.2f} mm"
+            if fault:
+                txt += "  FAULT " + ",".join(n for i, n in enumerate(FAULTS) if fault & (1 << i))
+            self.c_lbl[br].setText(txt)
+            self.c_lbl[br].setStyleSheet("color: #c00" if fault else "")
 
     # ------------------------------------------------------------------ calibration
     def _calib_tab(self):
@@ -545,6 +631,40 @@ class MainWindow(QtWidgets.QMainWindow):
         f2.addRow(self.btn_cp)
         lv.addWidget(g2)
 
+        g4 = QtWidgets.QGroupBox("Force  (rubber on a scale, device fixed)")
+        f4 = QtWidgets.QFormLayout(g4)
+        f4.addRow(QtWidgets.QLabel("Needs shaft + platform uploaded. Head starts\nabove the rubber; tare the scale when asked."))
+        self.cf_step = QtWidgets.QDoubleSpinBox(minimum=0.05, maximum=1.0, value=0.2, singleStep=0.05, decimals=2, suffix=" mm")
+        self.cf_settle = QtWidgets.QDoubleSpinBox(minimum=0.5, maximum=30, value=3.0, suffix=" s")
+        self.cf_fmax = QtWidgets.QDoubleSpinBox(minimum=0.5, maximum=30, value=6.0, decimals=1, suffix=" N")
+        self.cf_pmax = QtWidgets.QDoubleSpinBox(minimum=10, maximum=2000, value=300, decimals=0, suffix=" hPa")
+        self.cf_scale = QtWidgets.QComboBox()
+        self.cf_scale.addItems(["manual, grams", "manual, newtons", "serial scale"])
+        self.cf_port = QtWidgets.QLineEdit(placeholderText="COM5 (serial scale)")
+        self.cf_baud = QtWidgets.QComboBox()
+        self.cf_baud.addItems(["9600", "2400", "4800", "19200", "38400", "115200"])
+        f4.addRow("Step", self.cf_step)
+        f4.addRow("Settle per step (rubber creep)", self.cf_settle)
+        f4.addRow("Stop at force", self.cf_fmax)
+        f4.addRow("Stop at pressure", self.cf_pmax)
+        f4.addRow("Scale", self.cf_scale)
+        f4.addRow("Serial port / baud", self._hbox(self.cf_port, self.cf_baud))
+        self.btn_cf = QtWidgets.QPushButton("Run force calibration", clicked=self._cal_run_force)
+        f4.addRow(self.btn_cf)
+        lv.addWidget(g4)
+
+        g3 = QtWidgets.QGroupBox("3. Device")
+        h3 = QtWidgets.QHBoxLayout(g3)
+        h3.addWidget(QtWidgets.QLabel("Force source"))
+        self.cu_src = QtWidgets.QComboBox()
+        self.cu_src.addItems(["auto", "pressure", "stretch"])
+        h3.addWidget(self.cu_src)
+        h3.addWidget(QtWidgets.QPushButton("Upload latest to device", clicked=self._cal_upload))
+        h3.addWidget(QtWidgets.QPushButton("Show device cal", clicked=lambda: self.cmd(
+            f"cal {self.cal_branch.currentText()} show", cb=lambda r: self.cal_log.appendPlainText(
+                ("device: " if r.ok else "ERR ") + r.status))))
+        lv.addWidget(g3)
+
         row = QtWidgets.QHBoxLayout()
         self.btn_cstop = QtWidgets.QPushButton("STOP", clicked=self.cal_stop.set, enabled=False)
         self.btn_cstop.setStyleSheet("font-weight: bold; color: #c00")
@@ -573,6 +693,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.pl_B.addLegend(offset=(5, 5))
         self.pl_s = gp.addPlot(row=0, col=1, title="Height signal vs cord travel + table")
         self.cal_tabs.addTab(gp, "Platform result")
+        gf = pg.GraphicsLayoutWidget()
+        self.pl_fp = gf.addPlot(row=0, col=0, title="Force (N) vs pressure DC (hPa), filled = up, hollow = down")
+        self.pl_fs = gf.addPlot(row=0, col=1, title="Force (N) vs cord stretch x_shaft - x_plat (mm)")
+        self.cal_tabs.addTab(gf, "Force result")
         h.addWidget(self.cal_tabs, 1)
         self.cal_branch.currentTextChanged.connect(self._cal_load_shaft)
         self._cal_load_shaft(self.cal_branch.currentText())
@@ -583,9 +707,20 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cp_shaft_lbl.setText(f"shaft calibration: {path}" if path else
                                   "shaft calibration: none (platform run will use the on-chip angle)")
 
+    @staticmethod
+    def _hbox(*ws):
+        w = QtWidgets.QWidget()
+        h = QtWidgets.QHBoxLayout(w)
+        h.setContentsMargins(0, 0, 0, 0)
+        for x in ws:
+            h.addWidget(x)
+        return w
+
     def _cal_busy(self, busy):
         self.btn_cs.setEnabled(not busy)
         self.btn_cp.setEnabled(not busy)
+        self.btn_cf.setEnabled(not busy)
+        self.btn_sw.setEnabled(not busy)
         self.btn_cstop.setEnabled(busy)
 
     def _cal_start(self, kind, fn):
@@ -602,7 +737,7 @@ class MainWindow(QtWidgets.QMainWindow):
         def work():
             try:
                 res = fn(runner)
-                path = calrun.save(res)
+                path = calrun.save(res) if kind != "sweep" else res.get("csv", "")
                 self.bridge.cal_done.emit(kind, res, path)
             except calrun.Aborted:
                 self.bridge.cal_log.emit("aborted, motor braked")
@@ -628,6 +763,35 @@ class MainWindow(QtWidgets.QMainWindow):
         d, st, mx, sc = self.cp_duty.value(), self.cp_step.value(), self.cp_max.value(), self.shaft_cal
         self._cal_start("platform", lambda run: run.run_platform(b, d, st, mx, sign, sc))
 
+    def _ask_force(self, prompt):
+        unit = "g" if self.cf_scale.currentIndex() == 0 else "N"
+        v, ok = QtWidgets.QInputDialog.getDouble(self, "Scale reading", f"{prompt}  [{unit}]", 0.0, -1e6, 1e6, 3)
+        self.answers.put(calrun.SerialScale.to_newton(v, unit) if ok else None)
+
+    def _cal_run_force(self):
+        b = self.cal_branch.currentText()
+        step, settle, fmax, pmax = self.cf_step.value(), self.cf_settle.value(), self.cf_fmax.value(), self.cf_pmax.value()
+        scale = None
+        if self.cf_scale.currentIndex() == 2:
+            try:
+                scale = calrun.SerialScale(self.cf_port.text().strip(), int(self.cf_baud.currentText()))
+            except Exception as e:      # noqa: BLE001
+                QtWidgets.QMessageBox.warning(self, "Scale", str(e))
+                return
+            read = scale.read
+        else:
+            def read(prompt):
+                self.bridge.ask.emit(prompt)
+                return self.answers.get()
+
+        def fn(run):
+            try:
+                return run.run_force(b, step, settle, min(1.0, settle / 2), fmax, pmax, read)
+            finally:
+                if scale:
+                    scale.close()
+        self._cal_start("force", fn)
+
     def _cal_open(self):
         path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open calibration", calrun.CALIB_DIR, "JSON (*.json)")
         if path:
@@ -635,8 +799,42 @@ class MainWindow(QtWidgets.QMainWindow):
                 res = json.load(f)
             self._cal_show(res.get("type", ""), res, path)
 
+    def _cal_upload(self):
+        if not self.dev:
+            return
+        b = self.cal_branch.currentText()
+        shaft, sp = calrun.load_latest(b, "shaft")
+        plat, pp = calrun.load_latest(b, "platform")
+        force, fp_ = calrun.load_latest(b, "force")
+        src = {"auto": None, "pressure": 0, "stretch": 1}[self.cu_src.currentText()]
+        if not shaft and not force:
+            self.cal_log.appendPlainText(f"no calibration for {b}")
+            return
+        if plat and plat.get("shaft_angle_source") != "calibrated":
+            self.cal_log.appendPlainText("latest platform calibration was made without a shaft calibration: "
+                                         "uploading the shaft only; re-run the platform calibration")
+            plat = None
+        dev = self.dev
+
+        def work():
+            try:
+                st = calrun.upload(dev, b, shaft, plat, force, src)
+                self.bridge.cal_log.emit(f"uploaded {b}: {st}")
+            except Exception as e:      # noqa: BLE001 - shown to the user
+                self.bridge.cal_log.emit(f"upload failed: {e}")
+        self.cal_log.appendPlainText("uploading " + " + ".join(x for x in (sp, pp if plat else None, fp_) if x))
+        threading.Thread(target=work, daemon=True).start()
+
     def _cal_finished(self, kind, res, path):
         self._cal_busy(False)
+        if kind == "sweep":
+            if res is not None:
+                self._sweep_show(res)
+                self.cal_log.appendPlainText(f"sweep saved {res.get('csv')}")
+            else:
+                last = self.cal_log.toPlainText().splitlines()[-1:] or ["stopped"]
+                self.sw_summary.setText(f"<span style='color:#c00'>{last[0]}</span>")
+            return
         if self.btn_stream.isChecked():            # runs leave the stream off
             self.btn_stream.blockSignals(True)
             self.btn_stream.setChecked(False)
@@ -654,6 +852,9 @@ class MainWindow(QtWidgets.QMainWindow):
         def dec(a, n=3000):
             a = np.asarray(a)
             return a[:: max(1, len(a) // n)]
+        if kind == "force":
+            self._cal_show_force(res, path)
+            return
         if kind == "shaft":
             self.cal_tabs.setCurrentIndex(0)
             for p in (self.pl_xz, self.pl_xyz, self.pl_nl, self.pl_res):
@@ -699,6 +900,118 @@ class MainWindow(QtWidgets.QMainWindow):
                 f"sensitivity {res['sensitivity_mT_per_mm']:.3f} mT/mm, monotonic {res['monotonic_fraction']:.0%}, "
                 f"hysteresis {('%.3f mm' % hy) if hy is not None else '-'}<br>"
                 f"shaft angle: {res.get('shaft_angle_source', '?')}<br><small>{path}</small>")
+
+    def _cal_show_force(self, res, path):
+        self.cal_tabs.setCurrentIndex(2)
+        for pl, key, xk in ((self.pl_fp, "from_pressure", "_p"), (self.pl_fs, "from_stretch", "_s")):
+            pl.clear()
+            t = res.get(key)
+            if t:
+                pl.plot(t["x"], t["N"], pen=pg.mkPen("#d62728", width=2))
+            if xk in res:
+                x, f, up = np.asarray(res[xk], float), np.asarray(res["_f"], float), np.asarray(res["_up"], bool)
+                pl.plot(x[up], f[up], pen=None, symbol="o", symbolSize=7, symbolBrush=PEN[1])
+                pl.plot(x[~up], f[~up], pen=None, symbol="o", symbolSize=7, symbolBrush=None, symbolPen=PEN[1])
+
+        def desc(t, unit):
+            if not t:
+                return "-"
+            h = t.get("hysteresis_N")
+            return (f"rms error {t['rms_N']:.3f} N, sensitivity {t['sensitivity']:.4f} N/{unit}, "
+                    f"hysteresis {('%.3f N' % h) if h is not None else '-'}")
+        smm = res.get("stretch_mm_per_N")
+        self.cal_summary.setText(
+            f"<b>Force {res.get('branch', '')}</b>: {res['points']} points, up to {res['f_max_N']:.2f} N<br>"
+            f"from pressure: {desc(res.get('from_pressure'), 'hPa')}<br>"
+            f"from stretch: {desc(res.get('from_stretch'), 'mm')}<br>"
+            + (f"structure compliance {smm:.3f} mm/N, max stretch {res['max_stretch_mm']:.3f} mm "
+               f"-> set breakaway threshold &gt; {res['suggested_brk_mm']:.2f} mm (ctrl set brk)<br>" if smm else "")
+            + f"recommended source: <b>{'stretch' if res.get('recommended_src') else 'pressure'}</b>"
+            f"<br><small>{path}</small>")
+
+    # ------------------------------------------------------------------ pulse sweep
+    def _sweep_tab(self):
+        w = QtWidgets.QWidget()
+        h = QtWidgets.QHBoxLayout(w)
+        left = QtWidgets.QWidget(maximumWidth=330)
+        f = QtWidgets.QFormLayout(left)
+        f.addRow(QtWidgets.QLabel("Holds each level on the selected branches, records the\n"
+                                  "pulse and plots its amplitude per sensor (Pa).\nNeeds calibration (force mode: force calibration)."))
+        self.sw_br = {b: QtWidgets.QCheckBox(b, checked=True) for b in BRANCHES}
+        f.addRow("Branches", self._hbox(*self.sw_br.values()))
+        self.sw_mode = QtWidgets.QComboBox()
+        self.sw_mode.addItems(["force (N)", "pressure (hPa)"])
+        f.addRow("Hold-down", self.sw_mode)
+        self.sw_levels = QtWidgets.QLineEdit("0.5:0.5:5")
+        self.sw_levels.setToolTip("start:step:stop  or  a list: 0.5, 1, 2, 3")
+        f.addRow("Levels", self.sw_levels)
+        self.sw_settle = QtWidgets.QDoubleSpinBox(minimum=0.5, maximum=60, value=3, suffix=" s")
+        self.sw_rec = QtWidgets.QDoubleSpinBox(minimum=2, maximum=300, value=10, suffix=" s")
+        f.addRow("Settle per level", self.sw_settle)
+        f.addRow("Record per level", self.sw_rec)
+        self.btn_sw = QtWidgets.QPushButton("Run sweep", clicked=self._sweep_run)
+        f.addRow(self.btn_sw)
+        f.addRow(QtWidgets.QPushButton("STOP", clicked=self.cal_stop.set, styleSheet="font-weight: bold; color: #c00"))
+        self.sw_summary = QtWidgets.QLabel("")
+        self.sw_summary.setWordWrap(True)
+        self.sw_summary.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+        f.addRow(self.sw_summary)
+        h.addWidget(left)
+        gl = pg.GraphicsLayoutWidget()
+        self.sw_plots = {}
+        for r, b in enumerate(BRANCHES):
+            p = gl.addPlot(row=r, col=0, title=f"Branch {b}: pulse amplitude (Pa) vs hold-down")
+            p.addLegend(offset=(5, 5))
+            p.showGrid(x=True, y=True, alpha=0.3)
+            self.sw_plots[b] = p
+        h.addWidget(gl, 1)
+        return w
+
+    @staticmethod
+    def _parse_levels(txt):
+        txt = txt.strip()
+        if ":" in txt:
+            a, st, b = (float(x) for x in txt.split(":"))
+            n = int(round((b - a) / st)) + 1
+            return [round(a + i * st, 4) for i in range(max(n, 1))]
+        return [float(x) for x in txt.replace(";", ",").split(",") if x.strip()]
+
+    def _sweep_run(self):
+        if not self.dev:
+            self.statusBar().showMessage("not connected", 2000)
+            return
+        try:
+            levels = self._parse_levels(self.sw_levels.text())
+        except ValueError:
+            QtWidgets.QMessageBox.warning(self, "Sweep", "levels: start:step:stop or a comma list")
+            return
+        brs = [b for b, c in self.sw_br.items() if c.isChecked()]
+        mode = "force" if self.sw_mode.currentIndex() == 0 else "press"
+        settle, rec = self.sw_settle.value(), self.sw_rec.value()
+        out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sweeps")
+        os.makedirs(out, exist_ok=True)
+        csv_path = os.path.join(out, f"sweep_{time.strftime('%Y%m%d_%H%M%S')}.csv")
+        self.tabs.setCurrentIndex(self.tabs.indexOf(self.btn_sw.parentWidget().parentWidget()))
+        self._cal_start("sweep", lambda run: run.run_sweep(brs, mode, levels, settle, rec, csv_path))
+
+    def _sweep_show(self, res):
+        unit = "N" if res["mode"] == "force" else "hPa"
+        lv = np.asarray(res["levels"], float)
+        for b, p in self.sw_plots.items():
+            p.clear()
+            if b not in res["branches"]:
+                continue
+            for i in (1, 2, 3):
+                amp = [r[f"{b}{i}"]["amp_Pa"] for r in res["rows"]]
+                p.plot(lv, amp, pen=pg.mkPen(PEN[i - 1], width=2), symbol="o", symbolBrush=PEN[i - 1], name=f"{b}{i}")
+            p.setLabel("bottom", f"hold-down ({unit})")
+        txt = "<br>".join(f"<b>{b}</b>: max {v['amp_Pa']:.0f} Pa on {v['sensor']} at {v['level']:g} {unit}"
+                          for b, v in res["best"].items())
+        hrs = [r[f"{b}{i}"]["hr_bpm"] for r in res["rows"] for b in res["branches"] for i in (1, 2, 3)
+               if r[f"{b}{i}"]["hr_bpm"]]
+        if hrs:
+            txt += f"<br>heart rate ~{np.median(hrs):.0f} bpm"
+        self.sw_summary.setText(txt + f"<br><small>{res.get('csv', '')}</small>")
 
     def closeEvent(self, ev):
         self.cal_stop.set()

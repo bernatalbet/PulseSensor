@@ -19,6 +19,8 @@
 #include "tmag5273.h"
 #include "sense.h"
 #include "stream.h"
+#include "ctrl.h"
+#include "link_wifi.h"
 
 #include "driver/gpio.h"
 #include "esp_app_desc.h"
@@ -168,8 +170,8 @@ static void cmd_id(proto_io_t *io, int argc, char **argv)
         errors++;
     }
 
-    /* TMAG5273: expected on lanes x1 (shaft) and x2 (platform). */
-    const pbus_lanes_t tmag_exp = PBUS_POS1 | PBUS_POS2;
+    /* TMAG5273: expected on lanes x1 (shaft) and x3 (platform). */
+    const pbus_lanes_t tmag_exp = SENSE_TMAG_LANES;
     pbus_lanes_t ack = pbus_read(PBUS_ALL, TMAG_ADDR, TMAG_DEVICE_ID, &b, 3);
     for (int l = 0; l < PBUS_NUM_LANES; l++) {
         if (ack & (1u << l)) {
@@ -314,6 +316,7 @@ static void cmd_motor(proto_io_t *io, int argc, char **argv)
     esp_err_t err = ESP_OK;
     long duty, ms = 200;
     for (int m = first; m <= last && err == ESP_OK; m++) {
+        ctrl_release_branch(m);
         if (!strcasecmp(argv[2], "coast")) {
             err = motor_coast(m);
         } else if (!strcasecmp(argv[2], "brake")) {
@@ -401,7 +404,41 @@ static void cmd_echo(proto_io_t *io, int argc, char **argv)
 static void cmd_sleep(proto_io_t *io, int argc, char **argv)
 {
     OK("sleeping\n");
-    sys_deep_sleep();
+    sys_request_sleep();
+}
+
+/* power | power timeout <s> */
+static void cmd_power(proto_io_t *io, int argc, char **argv)
+{
+    long s;
+    if (argc >= 3 && !strcasecmp(argv[1], "timeout") && parse_int(argv[2], &s) && s >= 0) {
+        sys_set_timeout((uint32_t)s);
+    } else if (argc >= 2) {
+        ERR("arg", "power [timeout <s>]  (0 = never sleep)");
+        return;
+    }
+    OK("usb=%d host=%d streaming=%d vbat_mv=%d timeout_s=%lu sleep_in_s=%d\n", board_usb_present(),
+       sys_host_connected(), stream_active(), sys_vbat_mv(), (unsigned long)sys_get_timeout(), sys_seconds_to_sleep());
+}
+
+/* wifi | wifi set <ssid> <password> | wifi clear */
+static void cmd_wifi(proto_io_t *io, int argc, char **argv)
+{
+    char b[200];
+    if (argc >= 3 && !strcasecmp(argv[1], "set")) {
+        esp_err_t e = link_wifi_set_credentials(argv[2], argc >= 4 ? argv[3] : "");
+        if (e != ESP_OK) {
+            ERR("wifi", esp_err_to_name(e));
+            return;
+        }
+    } else if (argc >= 2 && !strcasecmp(argv[1], "clear")) {
+        link_wifi_clear_credentials();
+    } else if (argc >= 2) {
+        ERR("arg", "wifi [set <ssid> <password> | clear]");
+        return;
+    }
+    link_wifi_status(b, sizeof(b));
+    OK("%s\n", b);
 }
 
 static void cmd_reboot(proto_io_t *io, int argc, char **argv)
@@ -435,7 +472,7 @@ static void cmd_stream(proto_io_t *io, int argc, char **argv)
             ERR("stream", esp_err_to_name(err));
             return;
         }
-        OK("stream=1 rate_hz=%d div=%ld\n", sense_get_rate(), div);
+        OK("stream=1 rate_hz=%d div=%ld\n", SENSE_SLOT_HZ, div);
         return;
     }
     OK("stream=%d\n", stream_active());
@@ -508,7 +545,7 @@ static void cmd_imu(proto_io_t *io, int argc, char **argv)
        r[3] * g, r[4] * g, r[5] * g);
 }
 
-/* sense | sense stats [reset] | sense rate <hz> | sense press <1260|4060> <avg> | sense plane <shaft|plat> <off|xy|yz|xz>
+/* sense | sense stats [reset] | sense press <1260|4060> <avg> | sense plane <shaft|plat> <off|xy|yz|xz>
  * sense magavg <0..5> | sense apply */
 static void cmd_sense(proto_io_t *io, int argc, char **argv)
 {
@@ -523,15 +560,6 @@ static void cmd_sense(proto_io_t *io, int argc, char **argv)
            SENSE_SLOT_US);
         return;
     }
-    if (argc >= 3 && !strcasecmp(argv[1], "rate") && parse_int(argv[2], &v)) {
-        if (sense_set_rate((int)v) != ESP_OK) {
-            ERR("arg", "rate 25|50|100|200");
-            return;
-        }
-        sense_describe(b, sizeof(b));
-        OK("%s\n", b);
-        return;
-    }
     if (argc >= 4 && !strcasecmp(argv[1], "press") && parse_int(argv[2], &v) && parse_int(argv[3], &w)) {
         sense_set_press((int)v, (int)w);
     } else if (argc >= 4 && !strcasecmp(argv[1], "plane")) {
@@ -541,7 +569,7 @@ static void cmd_sense(proto_io_t *io, int argc, char **argv)
     } else if (argc >= 3 && !strcasecmp(argv[1], "magavg") && parse_int(argv[2], &v)) {
         sense_set_mag_avg((uint8_t)v);
     } else if (argc >= 2 && strcasecmp(argv[1], "apply")) {
-        ERR("arg", "sense [stats [reset] | rate <25|50|100|200> | press <fs> <avg> | plane <shaft|plat> <off|xy|yz|xz> | magavg <0..5> | apply]");
+        ERR("arg", "sense [stats [reset] | press <fs> <avg> | plane <shaft|plat> <off|xy|yz|xz> | magavg <0..5> | apply]");
         return;
     }
     if (argc >= 2 && board_rail_is_on()) {
@@ -560,6 +588,215 @@ static void cmd_sense(proto_io_t *io, int argc, char **argv)
     OK("%s\n", b);
 }
 
+
+static const char *fault_str(uint8_t f, char *buf, size_t n)
+{
+    static const char *names[] = {"slack", "breakaway", "stall", "overpress", "nocal", "sensor", "range", "wdt"};
+    int w = 0;
+    buf[0] = 0;
+    for (int i = 0; i < 8; i++) {
+        if (f & (1u << i)) {
+            w += snprintf(buf + w, n - w, "%s%s", w ? "," : "", names[i]);
+        }
+    }
+    if (!w) {
+        snprintf(buf, n, "-");
+    }
+    return buf;
+}
+
+static void print_ctrl(proto_io_t *io, int b)
+{
+    ctrl_status_t st;
+    char f[80];
+    ctrl_get_status(b, &st);
+    proto_printf(io, "%c mode=%s fault=%s cal=%d%d%d xs=%s%.3f xp=%s%.3f target=%.3f travel=%.2f "
+                     "p_dc=%.2f p_target=%.1f p0=%.2f force=%s%.2f f_target=%.2f duty=%.0f\n",
+                 'A' + b, ctrl_mode_name(st.mode), fault_str(st.fault, f, sizeof(f)), st.cal_shaft, st.cal_plat,
+                 st.cal_force, st.have_xs ? "" : "~", st.x_shaft, st.have_xp ? "" : "~", st.x_plat, st.x_target,
+                 st.travel_mm, st.p_dc, st.p_target, st.p0_ok ? st.p0 : 0.0f, st.have_f ? "" : "~", st.f_est,
+                 st.f_target, st.duty * 100);
+}
+
+static const char *ctrl_err(esp_err_t e)
+{
+    switch (e) {
+    case ESP_ERR_INVALID_STATE: return "branch not calibrated (shaft + platform)";
+    case ESP_ERR_NOT_ALLOWED:   return "breakaway latched: ctrl <b> clear first";
+    case ESP_ERR_NOT_FINISHED:  return "pressure baseline not captured yet (stream running?)";
+    case ESP_ERR_NOT_SUPPORTED: return "no force calibration (or force estimate unavailable)";
+    default:                    return esp_err_to_name(e);
+    }
+}
+
+/* ctrl | ctrl <b|all> idle|pos <mm>|press <hPa>|clear | ctrl zero | ctrl guard on|off
+ * ctrl wdt <ms> | ctrl set <param> <value> | ctrl params */
+static void cmd_ctrl(proto_io_t *io, int argc, char **argv)
+{
+    char b[400];
+    ctrl_ping();
+    if (argc < 2) {
+        for (int i = 0; i < NUM_BRANCHES; i++) {
+            print_ctrl(io, i);
+        }
+        OK("guard=%d wdt_ms=%lu sensing=%d\n", ctrl_guard_enabled(), (unsigned long)ctrl_get_wdt(), sense_running());
+        return;
+    }
+    if (!strcasecmp(argv[1], "zero")) {
+        ctrl_zero();
+        OK("baseline capture (0.5 s, needs sampling running)\n");
+        return;
+    }
+    if (!strcasecmp(argv[1], "guard") && argc >= 3) {
+        ctrl_guard(!strcasecmp(argv[2], "on"));
+        OK("guard=%d\n", ctrl_guard_enabled());
+        return;
+    }
+    if (!strcasecmp(argv[1], "wdt") && argc >= 3) {
+        long ms;
+        if (!parse_int(argv[2], &ms) || ms < 0) {
+            ERR("arg", "wdt <ms> (0 = off)");
+            return;
+        }
+        ctrl_set_wdt((uint32_t)ms);
+        OK("wdt_ms=%ld\n", ms);
+        return;
+    }
+    if (!strcasecmp(argv[1], "params")) {
+        ctrl_params_format(b, sizeof(b));
+        OK("%s\n", b);
+        return;
+    }
+    if (!strcasecmp(argv[1], "set") && argc >= 4) {
+        esp_err_t e = ctrl_param_set(argv[2], strtof(argv[3], NULL));
+        if (e != ESP_OK) {
+            ERR("arg", e == ESP_ERR_NOT_FOUND ? "unknown parameter (ctrl params)" : "value out of range");
+            return;
+        }
+        ctrl_params_format(b, sizeof(b));
+        OK("%s\n", b);
+        return;
+    }
+    int br = parse_branch(argv[1]);
+    if (br < 0 || argc < 3) {
+        ERR("arg", "ctrl <A|B|C|all> idle|pos <mm>|press <hPa>|force <N>|clear");
+        return;
+    }
+    int first = br == NUM_BRANCHES ? 0 : br, last = br == NUM_BRANCHES ? NUM_BRANCHES - 1 : br;
+    esp_err_t e = ESP_OK;
+    for (int i = first; i <= last && e == ESP_OK; i++) {
+        if (!strcasecmp(argv[2], "idle")) {
+            e = ctrl_idle(i);
+        } else if (!strcasecmp(argv[2], "clear")) {
+            ctrl_clear(i);
+        } else if ((!strcasecmp(argv[2], "pos") || !strcasecmp(argv[2], "press") ||
+                    !strcasecmp(argv[2], "force")) && argc >= 4) {
+            if (!board_rail_is_on() || !sense_running()) {
+                ERR("state", "sampling must be running (stream on)");
+                return;
+            }
+            float v = strtof(argv[3], NULL);
+            e = !strcasecmp(argv[2], "pos") ? ctrl_pos(i, v) : !strcasecmp(argv[2], "press") ? ctrl_press(i, v)
+                                                                                         : ctrl_force(i, v);
+        } else {
+            ERR("arg", "ctrl <b> idle|pos <mm>|press <hPa>|clear");
+            return;
+        }
+    }
+    if (e != ESP_OK) {
+        ERR("ctrl", ctrl_err(e));
+        return;
+    }
+    for (int i = first; i <= last; i++) {
+        print_ctrl(io, i);
+    }
+    OK("\n");
+}
+
+/* cal <b> show | clear | commit
+ * cal <b> shaft <xc> <zc> <a> <b> <rot>
+ * cal <b> lut <start> <v0> .. <vN>                (0.01 deg)
+ * cal <b> plat <sign> <ax> <ay> <az> <cx> <cy> <cz> <top_deg> <travel_mm> <n>
+ * cal <b> tab <start> <mm0> <sig0> <mm1> <sig1> ..
+ * cal <b> force <src 0=pressure|1=stretch> <n_p> <n_s>   |   cal <b> force off
+ * cal <b> fp <start> <hPa0> <N0> ..   /   cal <b> fs <start> <mm0> <N0> ..  */
+static void cmd_cal(proto_io_t *io, int argc, char **argv)
+{
+    char b[300];
+    int br = argc >= 3 ? parse_branch(argv[1]) : -1;
+    if (br < 0 || br >= NUM_BRANCHES) {
+        ERR("arg", "cal <A|B|C> show|clear|commit|shaft|lut|plat|tab ...");
+        return;
+    }
+    const char *op = argv[2];
+    esp_err_t e = ESP_ERR_INVALID_ARG;
+    if (!strcasecmp(op, "show")) {
+        ctrl_cal_format(br, b, sizeof(b));
+        OK("%s\n", b);
+        return;
+    } else if (!strcasecmp(op, "clear")) {
+        e = ctrl_cal_clear(br);
+    } else if (!strcasecmp(op, "commit")) {
+        e = ctrl_cal_commit(br, b, sizeof(b));
+        if (e != ESP_OK) {
+            ERR("cal", b);
+        } else {
+            OK("%s\n", b);
+        }
+        return;
+    } else if (!strcasecmp(op, "shaft") && argc >= 8) {
+        e = ctrl_cal_shaft(br, strtof(argv[3], NULL), strtof(argv[4], NULL), strtof(argv[5], NULL),
+                           strtof(argv[6], NULL), strtof(argv[7], NULL));
+    } else if (!strcasecmp(op, "lut") && argc >= 5) {
+        int16_t v[MAX_ARGS];
+        int n = 0;
+        for (int i = 4; i < argc; i++) {
+            v[n++] = (int16_t)strtol(argv[i], NULL, 10);
+        }
+        e = ctrl_cal_lut(br, (int)strtol(argv[3], NULL, 10), v, n);
+    } else if (!strcasecmp(op, "plat") && argc >= 13) {
+        float ax[3], ce[3];
+        for (int i = 0; i < 3; i++) {
+            ax[i] = strtof(argv[4 + i], NULL);
+            ce[i] = strtof(argv[7 + i], NULL);
+        }
+        e = ctrl_cal_plat(br, (int)strtol(argv[3], NULL, 10), ax, ce, strtof(argv[10], NULL),
+                          strtof(argv[11], NULL), (int)strtol(argv[12], NULL, 10));
+    } else if (!strcasecmp(op, "tab") && argc >= 6 && (argc - 4) % 2 == 0) {
+        float mm[MAX_ARGS / 2], sig[MAX_ARGS / 2];
+        int n = 0;
+        for (int i = 4; i + 1 < argc; i += 2) {
+            mm[n] = strtof(argv[i], NULL);
+            sig[n++] = strtof(argv[i + 1], NULL);
+        }
+        e = ctrl_cal_tab(br, (int)strtol(argv[3], NULL, 10), mm, sig, n);
+    } else if (!strcasecmp(op, "force") && argc >= 4 && !strcasecmp(argv[3], "off")) {
+        e = ctrl_cal_force_off(br);
+    } else if (!strcasecmp(op, "force") && argc >= 6) {
+        e = ctrl_cal_force(br, (int)strtol(argv[3], NULL, 10), (int)strtol(argv[4], NULL, 10),
+                           (int)strtol(argv[5], NULL, 10));
+    } else if ((!strcasecmp(op, "fp") || !strcasecmp(op, "fs")) && argc >= 6 && (argc - 4) % 2 == 0) {
+        float x[MAX_ARGS / 2], f[MAX_ARGS / 2];
+        int n = 0;
+        for (int i = 4; i + 1 < argc; i += 2) {
+            x[n] = strtof(argv[i], NULL);
+            f[n++] = strtof(argv[i + 1], NULL);
+        }
+        e = ctrl_cal_ftab(br, !strcasecmp(op, "fs"), (int)strtol(argv[3], NULL, 10), x, f, n);
+    }
+    if (e != ESP_OK) {
+        ERR("cal", esp_err_to_name(e));
+    } else {
+        OK("\n");
+    }
+}
+
+static void cmd_ping(proto_io_t *io, int argc, char **argv)
+{
+    ctrl_ping();
+    OK("pong\n");
+}
+
 static const cmd_t s_cmds[] = {
     {"help",   cmd_help,   "list commands"},
     {"ver",    cmd_ver,    "firmware version"},
@@ -572,13 +809,18 @@ static const cmd_t s_cmds[] = {
     {"press",  cmd_press,  "read 9 pressures (hPa)"},
     {"mag",    cmd_mag,    "read 6 magnetic sensors (mT, angle)"},
     {"imu",    cmd_imu,    "read accelerometer / gyro"},
-    {"sense",  cmd_sense,  "[stats [reset] | rate <hz> | press <fs> <avg> | plane <shaft|plat> <off|xy|yz|xz> | magavg <n> | apply]"},
+    {"sense",  cmd_sense,  "[stats [reset] | press <fs> <avg> | plane <shaft|plat> <off|xy|yz|xz> | magavg <n> | apply]"},
+    {"ctrl",   cmd_ctrl,   "[<A|B|C|all> idle|pos <mm>|press <hPa>|force <N>|clear] | zero | guard on|off | wdt <ms> | set <p> <v>"},
+    {"cal",    cmd_cal,    "<A|B|C> show|clear|shaft ..|lut ..|plat ..|tab ..|force ..|fp ..|fs ..|commit (calibration upload)"},
+    {"ping",   cmd_ping,   "host keep-alive (control watchdog)"},
     {"motor",  cmd_motor,  "[<A|B|C|all> coast|brake|<duty%> [ms]] (jog auto-brakes)"},
     {"bat",    cmd_bat,    "measure battery now"},
     {"chg",    cmd_chg,    "[on|off] charger enable (TS pin)"},
     {"led",    cmd_led,    "auto | <g|r> <off|on|blink|flash|breath> [0..100]"},
     {"gpio",   cmd_gpio,   "<n> read pin level"},
     {"echo",   cmd_echo,   "[on|off] console echo"},
+    {"power",  cmd_power,  "[timeout <s>] auto-sleep status / timeout"},
+    {"wifi",   cmd_wifi,   "[set <ssid> <pass> | clear] WiFi station + TCP server (port 3333)"},
     {"sleep",  cmd_sleep,  "enter deep sleep (wake: USB / accel)"},
     {"reboot", cmd_reboot, "restart"},
 };

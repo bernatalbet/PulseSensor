@@ -18,21 +18,27 @@
 
 static const char *TAG = "sense";
 
+typedef struct {
+    int64_t  t_us;
+    int16_t  mag[PBUS_NUM_LANES][3];
+    uint16_t ang[PBUS_NUM_LANES];
+    uint16_t m_nack;
+} sense_mag_t;
+
 static TaskHandle_t s_task;
 static gptimer_handle_t s_tmr;
 static SemaphoreHandle_t s_op;          /* serializes all sensor transactions */
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool s_running;
 static QueueHandle_t s_sub;
-static sense_mag_cb_t s_mag_cb;
+static sense_slot_cb_t s_slot_cb;
 static sense_sample_t s_last;
 static bool s_have_last;
 static sense_stats_t s_st;
 
 /* settings */
-static int s_nslots = 4;                /* 50 Hz */
 static lps28_fs_t s_fs = LPS28_FS_4060;
-static lps28_avg_t s_avg = LPS28_AVG_16;
+static lps28_avg_t s_avg = LPS28_AVG_8;      /* conversion must end within one slot */
 static tmag_plane_t s_plane_shaft = TMAG_ANGLE_XZ;
 static tmag_plane_t s_plane_plat = TMAG_ANGLE_OFF;   /* height uses raw XYZ + LUT */
 static uint8_t s_mavg = 3;              /* 8x */
@@ -102,11 +108,10 @@ static void sense_task(void *arg)
     (void)arg;
     timer_create();
 
-    static sense_sample_t cur, prev_p;      /* prev_p: pipelined pressure for N = 1 */
+    static sense_sample_t cur;
     static sense_mag_t mag;
     uint32_t seq = 0;
-    int slot = 0;
-    int64_t t_first = 0;
+    int64_t t_first = 0, t_prev_trig = 0;
     uint64_t k = 0;                         /* slots since start */
     bool was_running = false;
 
@@ -119,65 +124,60 @@ static void sense_task(void *arg)
         int64_t t0 = esp_timer_get_time();
         if (!was_running) {                 /* first slot after start */
             was_running = true;
-            slot = 0;
             k = 0;
             t_first = t0;
+            t_prev_trig = 0;
         } else if (n > 1) {
             portENTER_CRITICAL(&s_mux);
             s_st.missed_slots += n - 1;
             portEXIT_CRITICAL(&s_mux);
-            k += n - 1;                     /* keep slot numbering locked to the timer */
-            slot = (int)((slot + n - 1) % (uint32_t)s_nslots);
+            k += n - 1;                     /* stay locked to the timer */
         }
 
         xSemaphoreTake(s_op, portMAX_DELAY);
-        const int N = s_nslots;
+        memset(&cur, 0, sizeof(cur));
 
-        if (slot == 0) {
-            if (N == 1) {
-                read_pressure(&prev_p);     /* result of the previous trigger */
-            }
-            /* 1. TRIGGER: first bus action of the frame */
-            int64_t tt = esp_timer_get_time();
-            lps28_trigger(PBUS_ALL);
-            memset(&cur, 0, sizeof(cur));
-            cur.t_us = tt;
+        /* 1. pressure converted since the previous trigger (fixed duration) */
+        read_pressure(&cur);
+        cur.t_us = t_prev_trig;             /* sample instant = its trigger */
+        if (t_prev_trig == 0) {
+            cur.p_stale = PBUS_ALL;         /* first slot: no trigger of ours yet */
+        }
+
+        /* 2. trigger: constant offset from the timer edge */
+        int64_t tt = esp_timer_get_time();
+        lps28_trigger(PBUS_ALL);
+        if (t_prev_trig) {
             uint32_t jit = (uint32_t)llabs((tt - t_first) - (int64_t)(k * SENSE_SLOT_US));
             portENTER_CRITICAL(&s_mux);
             if (jit > s_st.max_jitter_us) {
                 s_st.max_jitter_us = jit;
             }
             portEXIT_CRITICAL(&s_mux);
+        } else {
+            t_first = tt - (int64_t)(k * SENSE_SLOT_US);
         }
+        t_prev_trig = tt;
 
-        /* 2. magnetic sensors, every slot */
+        /* 3. magnetic sensors */
         read_mag(&mag);
-        if (s_mag_cb) {
-            s_mag_cb(&mag);
-        }
+        memcpy(cur.mag, mag.mag, sizeof(cur.mag));
+        memcpy(cur.ang, mag.ang, sizeof(cur.ang));
+        cur.m_nack = mag.m_nack;
+        cur.m_t_us = mag.t_us;
 
-        if (slot == 0) {
-            /* 3. IMU once per frame */
-            cur.imu_err = imu_read_raw(cur.imu) != ESP_OK;
-            memcpy(cur.mag, mag.mag, sizeof(cur.mag));
-            memcpy(cur.ang, mag.ang, sizeof(cur.ang));
-            cur.m_nack = mag.m_nack;
-        }
+        /* 4. IMU */
+        cur.imu_err = imu_read_raw(cur.imu) != ESP_OK;
+        xSemaphoreGive(s_op);
 
-        if (slot == N - 1) {
-            /* 4. pressure of this frame (or previous one when N = 1) */
-            if (N == 1) {
-                memcpy(cur.p, prev_p.p, sizeof(cur.p));
-                memcpy(cur.pt, prev_p.pt, sizeof(cur.pt));
-                cur.p_nack = prev_p.p_nack;
-                cur.p_stale = prev_p.p_stale;
-            } else {
-                read_pressure(&cur);
-            }
+        /* 5. control loop (fills the control telemetry of the frame) */
+        if (s_slot_cb) {
+            s_slot_cb(&cur);
+        }
+        if (cur.t_us) {
             cur.seq = seq++;
             publish(&cur);
         }
-        xSemaphoreGive(s_op);
 
         uint32_t dt = (uint32_t)(esp_timer_get_time() - t0);
         portENTER_CRITICAL(&s_mux);
@@ -186,8 +186,6 @@ static void sense_task(void *arg)
             s_st.max_slot_us = dt;
         }
         portEXIT_CRITICAL(&s_mux);
-
-        slot = (slot + 1) % N;
         k++;
     }
 }
@@ -211,7 +209,6 @@ esp_err_t sense_configure(char *report, size_t n)
     pbus_lanes_t p = lps28_config(PBUS_ALL, s_fs, s_avg);
     pbus_lanes_t ms = tmag_config(SENSE_SHAFT_LANES, s_plane_shaft, s_mavg);
     pbus_lanes_t mp = tmag_config(SENSE_PLAT_LANES, s_plane_plat, s_mavg);
-    lps28_trigger(PBUS_ALL);                /* N = 1 pipeline has data on frame 0 */
     xSemaphoreGive(s_op);
 
     char a[48], b[48];
@@ -288,7 +285,7 @@ esp_err_t sense_get(sense_sample_t *out)
 
 void sense_subscribe(QueueHandle_t q) { s_sub = q; }
 
-void sense_set_mag_cb(sense_mag_cb_t cb) { s_mag_cb = cb; }
+void sense_set_slot_cb(sense_slot_cb_t cb) { s_slot_cb = cb; }
 
 void sense_get_stats(sense_stats_t *st, bool reset)
 {
@@ -299,24 +296,6 @@ void sense_get_stats(sense_stats_t *st, bool reset)
     }
     portEXIT_CRITICAL(&s_mux);
 }
-
-esp_err_t sense_set_rate(int hz)
-{
-    if (hz != 25 && hz != 50 && hz != 100 && hz != 200) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    bool was = s_running;
-    sense_stop();
-    s_nslots = SENSE_SLOT_HZ / hz;
-    if (was) {
-        sense_start();
-    }
-    return ESP_OK;
-}
-
-int sense_get_rate(void) { return SENSE_SLOT_HZ / s_nslots; }
-
-int sense_p_delay_frames(void) { return s_nslots == 1 ? 1 : 0; }
 
 void sense_set_press(int fs_hpa, int avg)
 {
@@ -346,9 +325,9 @@ void sense_set_mag_avg(uint8_t conv_avg) { s_mavg = conv_avg > 5 ? 5 : conv_avg;
 
 void sense_describe(char *buf, size_t n)
 {
-    snprintf(buf, n, "rate_hz=%d mag_hz=%d press_fs=%d press_avg=%d mag_avg=%dx shaft_plane=%s "
+    snprintf(buf, n, "rate_hz=%d press_fs=%d press_avg=%d mag_avg=%dx shaft_plane=%s "
                      "plat_plane=%s running=%d",
-             sense_get_rate(), SENSE_SLOT_HZ, s_fs == LPS28_FS_4060 ? 4060 : 1260,
+             SENSE_SLOT_HZ, s_fs == LPS28_FS_4060 ? 4060 : 1260,
              lps28_avg_samples(s_avg), 1 << s_mavg, tmag_plane_name(s_plane_shaft),
              tmag_plane_name(s_plane_plat), s_running);
 }

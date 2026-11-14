@@ -24,3 +24,11 @@ esp_err_t imu_config_stream(void);
 esp_err_t imu_power_down(void);
 /* raw[0..2] = accel X,Y,Z, raw[3..5] = gyro X,Y,Z */
 esp_err_t imu_read_raw(int16_t raw[6]);
+
+/* Flip-wake mode (deep sleep): accel 26 Hz low-power, 6D orientation change ->
+ * INT1 (latched, active high) = ACCEL_WU. Reading D6D_SRC clears the latch. */
+#define IMU_D6D_IA      0x40    /* event flag */
+#define IMU_D6D_ZH      0x20    /* Z axis up   */
+#define IMU_D6D_ZL      0x10    /* Z axis down */
+esp_err_t imu_config_flip_wake(void);
+esp_err_t imu_read_d6d(uint8_t *src);

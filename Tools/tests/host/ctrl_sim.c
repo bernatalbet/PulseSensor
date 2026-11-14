@@ -1,0 +1,390 @@
+/*
+ * Host test: the real firmware control layer (main/ctrl.c) in closed loop with a
+ * plant model, loaded with a calibration produced by the real Python pipeline
+ * (tests/gen_cal_cmds.py -> cal_A.txt, same commands the GUI uploads).
+ *
+ * Plant (branch A): motor + 531:1 gearbox (speed drops with cord force), spool r = 2 mm,
+ * stretchy cord, return magnet, optional skin (spring), bottom stop, "held down" and
+ * "breakaway lift" disturbances. Sensors use the same models as tests/sim_device.py.
+ *
+ * Build/run: see run_ctrl_sim.sh
+ */
+#include "../../../main/ctrl.c"
+
+#include <stdlib.h>
+
+int64_t g_now_us;
+
+/* ---------------------------------------------------------------- stubs */
+static float g_duty[3];
+static int g_brake[3];
+esp_err_t motor_set_duty(int m, float d) { g_duty[m] = d; g_brake[m] = 0; return ESP_OK; }
+esp_err_t motor_brake(int m) { g_duty[m] = 0; g_brake[m] = 1; return ESP_OK; }
+bool motor_is_enabled(void) { return true; }
+motor_state_t motor_get_state(int m, float *d) { if (d) *d = g_duty[m]; return g_brake[m] ? MOTOR_BRAKE : MOTOR_DRIVE; }
+float lps28_lsb_per_hpa(void) { return 2048.0f; }
+void sense_set_slot_cb(sense_slot_cb_t cb) { (void)cb; }
+
+/* ---------------------------------------------------------------- plant */
+#define TS      (-1)        /* duty sign that winds the cord (as in the simulation) */
+#define F_RET   0.3         /* return magnet, N */
+#define FS      15.0        /* cord force that stalls the motor at 100 % duty, N */
+#define W_FREE  (2 * M_PI * 0.8)  /* rad/s at 100 % duty, unloaded */
+
+static struct {
+    double th;              /* output shaft angle, rad */
+    double x_stop;          /* bottom stop, mm */
+    int skin;
+    double xs, ks;          /* skin contact position, stiffness N/mm */
+    double hold;            /* < 0: off; else the arm cannot rise above this (held down) */
+    double lift;            /* protection platform lift, mm */
+    double x_arm, F, F_skin;
+    double kc;              /* cord + structure stiffness, N/mm */
+} P = {.x_stop = 6.4, .hold = -1, .kc = 30.0};
+#define KC (P.kc)
+
+static void plant_solve(void)
+{
+    double x_eff = TS * P.th * 2.0 - P.lift;
+    double F, x;
+    if (P.hold >= 0 && x_eff < P.hold) {            /* arm held down, cord slack */
+        P.x_arm = P.hold;
+        P.F = 0;
+        P.F_skin = 0;
+        return;
+    }
+    if (x_eff <= 0) {                               /* released past the top: slack */
+        P.x_arm = 0;
+        P.F = 0;
+        P.F_skin = 0;
+        return;
+    }
+    F = F_RET;
+    x = x_eff - F / KC;
+    if (P.skin && x > P.xs) {
+        F = (F_RET + P.ks * (x_eff - P.xs)) / (1 + P.ks / KC);
+        x = x_eff - F / KC;
+    }
+    if (x > P.x_stop) {
+        x = P.x_stop;
+        F = KC * (x_eff - P.x_stop);
+    }
+    if (x < 0) {
+        x = 0;
+    }
+    P.x_arm = x;
+    P.F = F;
+    P.F_skin = (P.skin && x > P.xs) ? P.ks * (x - P.xs) : 0;
+}
+
+static void plant_step(double dt)
+{
+    plant_solve();
+    double d = g_duty[0];
+    if (d != 0) {
+        double w = W_FREE * d;
+        if (TS * d > 0) {                           /* winding against the cord force */
+            double f = 1 - P.F / (FS * fabs(d));
+            w *= f > 0 ? f : 0;
+        }
+        P.th += w * dt;
+    }
+    plant_solve();
+}
+
+static double nrm(void) { return ((rand() / (double)RAND_MAX) - 0.5) * 2.0; }
+
+static void make_sample(sense_sample_t *s)
+{
+    memset(s, 0, sizeof(*s));
+    const double t = g_now_us / 1e6;
+    /* pressure: skin force -> 20 hPa/N, plus a 1.2 Hz pulse */
+    double p_rel = 20.0 * P.F_skin + 2.0 * sin(2 * M_PI * 1.2 * t);
+    for (int l = 0; l < 9; l++) {
+        double pr = (l < 3) ? p_rel : 0;
+        s->p[l] = (int32_t)((1013.0 + pr + 0.05 * nrm()) * 2048.0);
+    }
+    /* shaft sensor (sim_device model) */
+    double th = P.th;
+    double ph = th + 0.2 * sin(2 * th) + 0.08 * cos(3 * th);
+    double u = 12 * cos(ph), w = 5 * sin(ph);
+    double sx = 30 + u * cos(0.6) - w * sin(0.6), sz = -8 + u * sin(0.6) + w * cos(0.6);
+    double x = P.x_arm;
+    double B[3] = {2 + 1.1 * x + 0.05 * x * x, -1 + 0.3 * x, 4 - 0.6 * x};
+    const double kb = 133.0 / 32768.0;
+    for (int b = 0; b < 3; b++) {
+        s->mag[b * 3][0] = (int16_t)lround((sx + 0.03 * nrm()) / kb);
+        s->mag[b * 3][1] = (int16_t)lround(0.5 / kb);
+        s->mag[b * 3][2] = (int16_t)lround((sz + 0.03 * nrm()) / kb);
+        for (int a = 0; a < 3; a++) {
+            s->mag[b * 3 + SENSE_PLAT_IDX][a] = (int16_t)lround((B[a] + 0.03 * nrm()) / kb);
+        }
+    }
+}
+
+static void run(double seconds)
+{
+    int slots = (int)(seconds * 200);
+    for (int k = 0; k < slots; k++) {
+        for (int i = 0; i < 5; i++) {
+            plant_step(0.001);
+            g_now_us += 1000;
+        }
+        sense_sample_t s;
+        make_sample(&s);
+        ctrl_on_slot(&s);
+    }
+}
+
+/* ---------------------------------------------------------------- checks */
+static int g_fail;
+static void check(const char *name, int ok, const char *fmt, ...)
+{
+    va_list ap;
+    printf("[%s] %-46s ", ok ? "PASS" : "FAIL", name);
+    va_start(ap, fmt);
+    vprintf(fmt, ap);
+    va_end(ap);
+    printf("\n");
+    g_fail += !ok;
+}
+
+static ctrl_status_t st(void)
+{
+    ctrl_status_t s;
+    ctrl_get_status(0, &s);
+    return s;
+}
+
+static void load_cal_ex(const char *path, int only_shaft);
+static void load_cal(const char *path) { load_cal_ex(path, 0); }
+
+static void run(double seconds);
+static ctrl_status_t st(void);
+
+/* Scale calibration, as on the bench: rubber (skin model) under the head, step the
+ * position, wait, read the "scale" (true skin force) and the device estimates. */
+static void upload_force(int src)
+{
+    float px[FT_MAX], pN[FT_MAX], sx[FT_MAX], sN[FT_MAX];
+    int n = 0;
+    ctrl_cal_force_off(0);                 /* the old force calibration must not act during the run */
+    P.skin = 1; P.xs = 1.5; P.ks = 4.0;
+    for (float pos = 1.25f; pos <= 3.51f && n < FT_MAX; pos += 0.25f) {
+        ctrl_pos(0, pos);
+        run(2.0);
+        double sp = 0, ss = 0, sf = 0;
+        for (int k = 0; k < 20; k++) {             /* average 1 s */
+            run(0.05);
+            ctrl_status_t q = st();
+            sp += q.p_dc; ss += q.x_shaft - q.x_plat; sf += P.F_skin;
+        }
+        px[n] = sp / 20; sx[n] = ss / 20; pN[n] = sN[n] = sf / 20;
+        n++;
+    }
+    /* tables need increasing x (host does the same: sort + enforce) */
+    for (int a = 1; a < n; a++) {
+        if (px[a] <= px[a - 1]) px[a] = px[a - 1] + 0.01f;
+        if (sx[a] <= sx[a - 1]) sx[a] = sx[a - 1] + 0.0005f;
+    }
+    if (ctrl_cal_force(0, src, n, n) || ctrl_cal_ftab(0, false, 0, px, pN, n) ||
+        ctrl_cal_ftab(0, true, 0, sx, sN, n)) {
+        printf("force upload failed\n");
+        exit(2);
+    }
+    char why[200];
+    esp_err_t e = ctrl_cal_commit(0, why, sizeof(why));
+    printf("force cal (kc=%.0f N/mm, src %s): %d points, stretch %.3f..%.3f mm for %.1f..%.1f N -> %d\n",
+           P.kc, src ? "stretch" : "pressure", n, sx[0], sx[n - 1], sN[0], sN[n - 1], e);
+    ctrl_idle(0);
+    run(0.2);
+}
+
+static void load_cal_ex(const char *path, int only_shaft)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        printf("cannot open %s\n", path);
+        exit(2);
+    }
+    char line[1024];
+    while (fgets(line, sizeof(line), f)) {
+        char *tok[64];
+        int n = 0;
+        for (char *t = strtok(line, " \r\n"); t && n < 64; t = strtok(NULL, " \r\n")) {
+            tok[n++] = t;
+        }
+        if (n < 3 || strcmp(tok[0], "cal")) {
+            continue;
+        }
+        if (only_shaft && (!strcmp(tok[2], "plat") || !strcmp(tok[2], "tab"))) {
+            continue;
+        }
+        int b = tok[1][0] - 'A';
+        esp_err_t e = ESP_FAIL;
+        if (!strcmp(tok[2], "shaft")) {
+            e = ctrl_cal_shaft(b, atof(tok[3]), atof(tok[4]), atof(tok[5]), atof(tok[6]), atof(tok[7]));
+        } else if (!strcmp(tok[2], "lut")) {
+            int16_t v[64];
+            for (int i = 4; i < n; i++) v[i - 4] = (int16_t)atoi(tok[i]);
+            e = ctrl_cal_lut(b, atoi(tok[3]), v, n - 4);
+        } else if (!strcmp(tok[2], "plat")) {
+            float ax[3] = {atof(tok[4]), atof(tok[5]), atof(tok[6])};
+            float ce[3] = {atof(tok[7]), atof(tok[8]), atof(tok[9])};
+            e = ctrl_cal_plat(b, atoi(tok[3]), ax, ce, atof(tok[10]), atof(tok[11]), atoi(tok[12]));
+        } else if (!strcmp(tok[2], "tab")) {
+            float mm[32], sg[32];
+            int m = 0;
+            for (int i = 4; i + 1 < n; i += 2, m++) { mm[m] = atof(tok[i]); sg[m] = atof(tok[i + 1]); }
+            e = ctrl_cal_tab(b, atoi(tok[3]), mm, sg, m);
+        } else if (!strcmp(tok[2], "commit")) {
+            char why[200];
+            e = ctrl_cal_commit(b, why, sizeof(why));
+            printf("commit: %s\n", why);
+        }
+        if (e != ESP_OK) {
+            printf("cal command failed: %s ...\n", tok[2]);
+            exit(2);
+        }
+    }
+    fclose(f);
+}
+
+int main(int argc, char **argv)
+{
+    srand(1);
+    load_cal(argc > 1 ? argv[1] : "cal_A.txt");
+    ctrl_status_t s;
+
+    run(1.0);
+    s = st();
+    check("calibration committed (shaft + platform)", s.cal_shaft && s.cal_plat, "shaft=%d plat=%d", s.cal_shaft, s.cal_plat);
+    check("idle at top: estimates near 0", s.have_xs && s.have_xp && fabs(s.x_shaft) < 0.15 &&
+          fabs(s.x_plat) < 0.15 && s.p0_ok,
+          "xs=%.3f xp=%.3f p0_ok=%d", s.x_shaft, s.x_plat, s.p0_ok);
+
+    ctrl_pos(0, 3.0f);
+    run(6.0);
+    s = st();
+    check("pos 3.0 mm", fabs(s.x_shaft - 3.0) < 0.1 && fabs(P.x_arm - 3.0) < 0.2 && s.fault == 0,
+          "xs=%.3f xp=%.3f arm=%.3f fault=0x%02x", s.x_shaft, s.x_plat, P.x_arm, s.fault);
+
+    ctrl_pos(0, 0.5f);
+    run(5.0);
+    s = st();
+    check("pos 0.5 mm (release)", fabs(s.x_shaft - 0.5) < 0.1 && s.fault == 0,
+          "xs=%.3f xp=%.3f fault=0x%02x", s.x_shaft, s.x_plat, s.fault);
+
+    P.skin = 1; P.xs = 1.5; P.ks = 4.0;
+    ctrl_press(0, 80.0f);
+    run(15.0);
+    s = st();
+    check("press 80 hPa on skin", fabs(s.p_dc - 80) < 6 && s.fault == 0,
+          "p_dc=%.1f xs=%.3f arm=%.3f F=%.2fN fault=0x%02x", s.p_dc, s.x_shaft, P.x_arm, P.F, s.fault);
+
+    /* slack: arm held down while releasing */
+    ctrl_idle(0);
+    run(0.2);
+    P.skin = 0;
+    P.hold = P.x_arm;
+    ctrl_pos(0, 0.5f);
+    run(4.0);
+    s = st();
+    check("slack detected and re-tensioned", (s.fault & CF_SLACK) && fabs(s.x_plat - s.x_shaft) < 0.3 &&
+          s.mode != CTRL_RETENSION,
+          "fault=0x%02x mode=%s xs=%.3f xp=%.3f hold=%.2f", s.fault, ctrl_mode_name(s.mode), s.x_shaft, s.x_plat, P.hold);
+    P.hold = -1;
+    ctrl_clear(0);
+
+    /* breakaway */
+    ctrl_pos(0, 3.0f);
+    run(5.0);
+    P.lift = 2.0;
+    run(0.05);
+    s = st();
+    check("breakaway latched within 50 ms", (s.fault & CF_BREAKAWAY) && s.mode == CTRL_IDLE,
+          "fault=0x%02x mode=%s xs=%.3f xp=%.3f", s.fault, ctrl_mode_name(s.mode), s.x_shaft, s.x_plat);
+    check("motion refused while latched", ctrl_pos(0, 1.0f) == ESP_ERR_NOT_ALLOWED, "");
+    P.lift = 0;
+    run(0.5);
+    ctrl_clear(0);
+
+    /* overpressure */
+    ctrl_param_set("pmax", 100);
+    P.skin = 1; P.xs = 1.0; P.ks = 10.0;
+    ctrl_pos(0, 3.5f);
+    run(8.0);
+    s = st();
+    check("overpressure -> relief", (s.fault & CF_OVERPRESS) && s.p_dc < 100 && s.mode == CTRL_IDLE,
+          "fault=0x%02x p_dc=%.1f mode=%s arm=%.2f", s.fault, s.p_dc, ctrl_mode_name(s.mode), P.x_arm);
+    ctrl_param_set("pmax", 300);
+    ctrl_clear(0);
+
+    /* stall at a mechanical stop short of the calibrated travel; cord stretch must not look like breakaway */
+    P.skin = 0;
+    P.x_stop = 5.0;
+    ctrl_pos(0, 6.0f);
+    run(6.0);
+    s = st();
+    check("stall at an early stop, no false breakaway", (s.fault & CF_STALL) && !(s.fault & CF_BREAKAWAY),
+          "fault=0x%02x xs=%.3f xp=%.3f F=%.1fN", s.fault, s.x_shaft, s.x_plat, P.F);
+
+    /* ---- force control ---- */
+    P.x_stop = 6.4;
+    ctrl_idle(0);
+    ctrl_clear(0);
+    ctrl_pos(0, 0.0f);
+    run(4.0);
+    upload_force(0);
+    s = st();
+    check("force-only upload keeps shaft + platform", s.cal_shaft && s.cal_plat && s.cal_force,
+          "cal=%d%d%d", s.cal_shaft, s.cal_plat, s.cal_force);
+    run(1.0);
+    P.skin = 1; P.xs = 1.5; P.ks = 4.0;
+    ctrl_force(0, 3.0f);
+    run(15.0);
+    s = st();
+    check("force 3.0 N from pressure", fabs(P.F_skin - 3.0) < 0.3 && s.fault == 0,
+          "true=%.2fN est=%.2fN arm=%.2f fault=0x%02x", P.F_skin, s.f_est, P.x_arm, s.fault);
+
+    /* stretch estimate with a stiff structure (30 N/mm, 0.03 mm/N): informative only */
+    upload_force(1);
+    ctrl_force(0, 2.0f);
+    run(15.0);
+    s = st();
+    printf("[INFO] force 2.0 N from stretch, stiff 30 N/mm:         true=%.2fN est=%.2fN\n", P.F_skin, s.f_est);
+
+    /* compliant structure (3 N/mm, 0.33 mm/N): the stretch estimate must work */
+    ctrl_idle(0);
+    ctrl_clear(0);
+    P.kc = 3.0;
+    ctrl_param_set("brk", 3.0f);       /* normal stretch is now up to ~1.2 mm: breakaway threshold above it */
+    upload_force(1);
+    ctrl_force(0, 2.0f);
+    run(15.0);
+    s = st();
+    check("force 2.0 N from stretch, compliant 3 N/mm", fabs(P.F_skin - 2.0) < 0.4 && s.fault == 0,
+          "true=%.2fN est=%.2fN stretch=%.3fmm fault=0x%02x", P.F_skin, s.f_est, s.x_shaft - s.x_plat, s.fault);
+    P.kc = 30.0;
+    ctrl_param_set("brk", 1.0f);
+    ctrl_idle(0);
+    ctrl_clear(0);
+
+    upload_force(0);
+    ctrl_param_set("fmax", 4.0f);
+    ctrl_pos(0, 4.5f);
+    run(8.0);
+    s = st();
+    check("force > fmax -> relief", (s.fault & CF_OVERPRESS) && s.mode == CTRL_IDLE && P.F_skin < 4.0,
+          "fault=0x%02x mode=%s true=%.2fN", s.fault, ctrl_mode_name(s.mode), P.F_skin);
+    ctrl_param_set("fmax", 8.0f);
+    ctrl_clear(0);
+
+    load_cal_ex(argc > 1 ? argv[1] : "cal_A.txt", 1);   /* shaft only */
+    s = st();
+    check("shaft-only re-upload invalidates platform", s.cal_shaft && !s.cal_plat, "cal=%d%d%d",
+          s.cal_shaft, s.cal_plat, s.cal_force);
+
+    printf("\n%s (%d failed)\n", g_fail ? "FAILED" : "ALL PASSED", g_fail);
+    return g_fail ? 1 : 0;
+}

@@ -7,6 +7,7 @@ ESP32-S3 firmware for a 3 × 3 radial-pulse sensor with 3 motorized pressure bra
 - [docs/Hardware_Review.md](docs/Hardware_Review.md): pre-assembly pinout/circuit review
 - [docs/Firmware_Plan.md](docs/Firmware_Plan.md): architecture and phases
 - [docs/Bringup.md](docs/Bringup.md): first power-on procedure
+- [docs/Measurement.md](docs/Measurement.md): force calibration, pulse sweep, arterial pressure
 
 ## Build
 
@@ -20,14 +21,16 @@ idf.py build flash monitor
 ## Layout
 
 ```
-main/            app_main, rail sequencing (sys), ASCII protocol (proto), USB console
 components/
   board/         pin map, safe pin states, rail switch, deep sleep
   pbus/          9-lane parallel bit-banged I2C (shared SCL)
   motor/         TMI8118 over MCPWM, 20 kHz
   battery/       BATT_GATE pulse + ADC
   leds/          LEDC pattern engine
-  imu/           LSM6DSO (hardware I2C)
+  imu/           LSM6DSO (hardware I2C), flip-wake mode
+  lps28dfw/ tmag5273/   lane-parallel sensor drivers
+main/            app_main, sys (power/LEDs/sleep), sense (200 Hz sampling), ctrl (control +
+                 safety + calibration), stream, proto (commands), console_usb, link_wifi, flip
 Tools/           Python host tools (pip install -r Tools/requirements.txt)
                  ps_gui.py = control panel: live plots, motors, calibration
                  tests/ = calibration math + simulated-device tests
@@ -35,4 +38,7 @@ Tools/           Python host tools (pip install -r Tools/requirements.txt)
 
 ## Status
 
-Phases 0–3 (bring-up, sensors, slot-scheduled sampling, host GUI). See the plan for what comes next.
+All firmware phases are implemented and build: fixed 200 Hz sampling, motor control with
+safety guards, calibration, power management, flip wake, WiFi. Host tests: calibration
+math, simulated calibration runs, and the firmware control loop compiled on the PC
+(`Tools/tests`). Nothing has run on hardware yet; start with [docs/Bringup.md](docs/Bringup.md).

@@ -8,6 +8,7 @@ Protocol (see docs/Firmware_Plan.md):
 from __future__ import annotations
 
 import re
+import socket
 import threading
 import time
 from dataclasses import dataclass, field
@@ -17,6 +18,38 @@ import serial
 import serial.tools.list_ports
 
 ESPRESSIF_VID = 0x303A
+TCP_PORT = 3333
+DEFAULT_HOST = "tcp://pulsesensor.local:3333"
+
+
+class TcpTransport:
+    """Same read/write/close surface as pyserial, over the device's TCP server."""
+
+    def __init__(self, url: str):
+        hostport = url[len("tcp://"):] if url.startswith("tcp://") else url
+        host, _, port = hostport.partition(":")
+        self.sock = socket.create_connection((host, int(port or TCP_PORT)), timeout=5)
+        self.sock.settimeout(0.05)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+    def read(self, n: int) -> bytes:
+        try:
+            d = self.sock.recv(n)
+        except socket.timeout:
+            return b""
+        if not d:
+            raise OSError("connection closed by device")
+        return d
+
+    def write(self, b: bytes):
+        self.sock.sendall(b)
+
+    def close(self):
+        self.sock.close()
+
+
+def is_network(port: str) -> bool:
+    return port.startswith("tcp://") or (":" in port and not port.upper().startswith("COM"))
 _LOG_RE = re.compile(r"^(\x1b\[[0-9;]*m)?[EWIDV] \(\d+\) ")
 
 
@@ -64,7 +97,7 @@ class Device:
         if not port:
             raise RuntimeError("no ESP32-S3 USB port found (VID 0x303A); pass --port")
         self.port = port
-        self.ser = serial.Serial(port, baud, timeout=0.05)
+        self.ser = TcpTransport(port) if is_network(port) else serial.Serial(port, baud, timeout=0.05)
         self._rx: Queue[str] = Queue()
         self._cmd_lock = threading.Lock()
         self._stop = False
@@ -92,7 +125,7 @@ class Device:
         while not self._stop:
             try:
                 chunk = self.ser.read(512)
-            except serial.SerialException:
+            except (serial.SerialException, OSError):
                 break
             if not chunk:
                 continue

@@ -51,7 +51,7 @@ MCU: **ESP32-S3-MINI-1-N8** (8 MB flash, no PSRAM). Framework: ESP-IDF v6.0.x.
 
 ### 1.2c Bodies and magnets (per branch)
 
-- **Fixed:** housing + main PCB. The **platform TMAG** (SDA2) is soldered on the main
+- **Fixed:** housing + main PCB. The **platform TMAG** (SDA3) is soldered on the main
   PCB and sees a magnet glued on the primary arm.
 - **Primary arm** (moves with every press): carries the motor, the spool and the sensor
   head. The head is a small PCB with the 3 pressure sensors on the wrist side and the
@@ -95,8 +95,8 @@ Total: 15 I²C devices with fixed or colliding addresses. They are reached throu
 |--------|-------------------------------------|
 | SCL    | All 15 devices (push-pull GPIO + 200 Ω series) |
 | SDA1   | Pressure sensor P1 + **shaft** TMAG |
-| SDA2   | Pressure sensor P2 + **platform** TMAG |
-| SDA3   | Pressure sensor P3 only             |
+| SDA2   | Pressure sensor P2 only |
+| SDA3   | Pressure sensor P3 + **platform** TMAG (main PCB) |
 
 The SDA GPIOs run open-drain, each with its own 4.7 kΩ pull-up to the switched sensor rail.
 

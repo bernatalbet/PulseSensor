@@ -157,7 +157,7 @@ const char *board_reset_reason_str(void)
     }
 }
 
-void board_enter_deep_sleep(void)
+void board_enter_deep_sleep(uint64_t timer_us)
 {
     /* Rail off, everything into its safe level, then latch the pads. */
     board_rail_set(false);
@@ -181,9 +181,12 @@ void board_enter_deep_sleep(void)
     rtc_gpio_pulldown_dis(PIN_USB_PRESENT);
     ESP_ERROR_CHECK(esp_sleep_enable_ext1_wakeup_io(wake_mask, ESP_EXT1_WAKEUP_ANY_HIGH));
 
+    if (timer_us) {
+        esp_sleep_enable_timer_wakeup(timer_us);
+    }
     if (board_usb_present() || board_accel_wu()) {
         ESP_LOGW(TAG, "a wake source is already high -> will wake immediately");
     }
-    ESP_LOGI(TAG, "entering deep sleep");
+    ESP_LOGD(TAG, "entering deep sleep");
     esp_deep_sleep_start();
 }

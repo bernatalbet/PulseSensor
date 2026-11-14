@@ -26,4 +26,4 @@ const char *board_reset_reason_str(void);
 /* Hold all outputs in their sleep-safe state and enter deep sleep with EXT1
  * wake on ACCEL_WU | USB_PRESENT (any high). Caller must have turned the rail
  * off and parked motors / LEDs first. Does not return. */
-void board_enter_deep_sleep(void) __attribute__((noreturn));
+void board_enter_deep_sleep(uint64_t timer_us) __attribute__((noreturn));   /* 0 = no timer */

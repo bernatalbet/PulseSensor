@@ -1,0 +1,908 @@
+#include "ctrl.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
+
+#include "board_pins.h"
+#include "lps28dfw.h"
+#include "motor.h"
+#include "tmag5273.h"
+
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "nvs.h"
+
+static const char *TAG = "ctrl";
+
+#define R_SPOOL_MM      2.0f
+#define LUT_N           256
+#define TAB_MAX         64
+#define DT              (SENSE_SLOT_US / 1e6f)
+#define KB              (TMAG_FULL_SCALE_MT / 32768.0f)
+#define HIST_N          20          /* 100 ms of shaft angle history (stall) */
+#define P0_FRAMES       100         /* 0.5 s baseline average */
+#define CAL_MAGIC       0x50534332u /* "PSC2" (adds force) */
+#define FT_MAX          16          /* force table points */
+#define DEG2RAD         ((float)M_PI / 180.0f)
+
+typedef struct {
+    /* shaft: ellipse + LUT (correction at bin centers phi = -pi + (i + 0.5) * 2pi / N) */
+    float xc, zc, a, b, rot;
+    int16_t lut[LUT_N];             /* 0.01 deg */
+    uint8_t shaft_ok;
+    /* platform */
+    int8_t sign;                    /* motor duty sign that winds the cord */
+    float axis[3], center[3];
+    float top_deg;                  /* calibrated (wrapped) shaft angle at the top */
+    float travel_mm;
+    uint8_t n;
+    float tab_mm[TAB_MAX], tab_sig[TAB_MAX];   /* tab_sig strictly increasing */
+    uint8_t plat_ok;
+    /* force (rubber on a scale): two independent estimates */
+    uint8_t f_src;                  /* 0 = from pressure DC, 1 = from cord stretch */
+    uint8_t fp_n, fs_n;
+    float fp_x[FT_MAX], fp_N[FT_MAX];          /* p_dc (hPa) -> N, x increasing */
+    float fs_x[FT_MAX], fs_N[FT_MAX];          /* x_shaft - x_plat (mm) -> N, x increasing */
+    uint8_t force_ok;
+} cal_data_t;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t size;
+    cal_data_t d;
+} cal_blob_t;
+
+typedef struct {
+    ctrl_mode_t mode, prev_mode;
+    uint8_t fault;
+    bool est_init;
+    float ang_prev, unw, top_unw;
+    bool have_xs, have_xp;
+    float x_shaft, x_plat, x_target;
+    float p_dc, p_target;
+    double p0_acc;
+    int p0_n;
+    float p0;
+    bool p0_ok;
+    float u;                        /* tension-positive duty after slew */
+    float hist[HIST_N];
+    int hist_i, hist_n;
+    int stall_cnt, cool_cnt;
+    bool brake_req;
+    float applied;                  /* last motor duty sent (motor sign) */
+    bool applied_valid;
+    float f_est, f_target;          /* N */
+    bool have_f;
+} br_t;
+
+typedef struct {
+    float kp, dmin, dmax, slew, deadband;
+    float kpress, vmax;
+    float slack, brk, pmax, relief, retension;
+    float stall_duty, stall_deg, stall_ms;
+    float kforce, fmax;
+} cfg_t;
+
+static cfg_t s_cfg = {
+    .kp = 0.6f,          /* duty per mm of error */
+    .dmin = 0.15f,       /* friction breakaway duty */
+    .dmax = 0.70f,
+    .slew = 0.02f,       /* duty change per 5 ms slot */
+    .deadband = 0.03f,   /* mm */
+    .kpress = 0.02f,     /* mm/s of target motion per hPa of error */
+    .vmax = 1.0f,        /* mm/s */
+    .slack = 0.30f,      /* mm */
+    .brk = 1.00f,        /* mm */
+    .pmax = 300.0f,      /* hPa above baseline */
+    .relief = 0.40f,
+    .retension = 0.30f,
+    .stall_duty = 0.25f,
+    .stall_deg = 0.5f,   /* per 100 ms */
+    .stall_ms = 400.0f,
+    .kforce = 0.3f,      /* mm/s of target motion per N of error */
+    .fmax = 8.0f,        /* N */
+};
+
+typedef struct {
+    const char *name;
+    float *v;
+    float lo, hi;
+} param_t;
+
+static const param_t s_params[] = {
+    {"kp", &s_cfg.kp, 0, 10},             {"dmin", &s_cfg.dmin, 0, 0.9f},
+    {"dmax", &s_cfg.dmax, 0.05f, 0.95f},  {"slew", &s_cfg.slew, 0.001f, 1},
+    {"deadband", &s_cfg.deadband, 0, 2},  {"kpress", &s_cfg.kpress, 0, 1},
+    {"vmax", &s_cfg.vmax, 0.01f, 20},     {"slack", &s_cfg.slack, 0.05f, 5},
+    {"brk", &s_cfg.brk, 0.1f, 10},        {"pmax", &s_cfg.pmax, 1, 3000},
+    {"relief", &s_cfg.relief, 0.05f, 0.95f}, {"retension", &s_cfg.retension, 0.05f, 0.95f},
+    {"stall_duty", &s_cfg.stall_duty, 0.05f, 1}, {"stall_deg", &s_cfg.stall_deg, 0, 20},
+    {"stall_ms", &s_cfg.stall_ms, 50, 5000},
+    {"kforce", &s_cfg.kforce, 0, 10},     {"fmax", &s_cfg.fmax, 0.1f, 50},
+};
+
+static cal_data_t s_cal[NUM_BRANCHES];
+static cal_data_t s_stage[NUM_BRANCHES];
+static bool s_staging[NUM_BRANCHES];                    /* stage started from the active set */
+static bool s_up_shaft[NUM_BRANCHES], s_up_plat[NUM_BRANCHES], s_up_force[NUM_BRANCHES];
+static uint32_t s_stage_lut[NUM_BRANCHES][LUT_N / 32];  /* written-bins bitmap */
+static uint64_t s_stage_tab[NUM_BRANCHES];
+static uint32_t s_stage_fp[NUM_BRANCHES], s_stage_fs[NUM_BRANCHES];
+static br_t s_br[NUM_BRANCHES];
+static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool s_guard = true;
+static volatile uint32_t s_wdt_ms;
+static volatile int64_t s_last_ping;
+
+/* ------------------------------------------------------------------ math */
+
+static float wrap180(float d)
+{
+    while (d > 180.0f) {
+        d -= 360.0f;
+    }
+    while (d <= -180.0f) {
+        d += 360.0f;
+    }
+    return d;
+}
+
+static float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+static float shaft_angle_deg(const cal_data_t *c, float x, float z)
+{
+    float cs = cosf(c->rot), sn = sinf(c->rot);
+    float dx = x - c->xc, dz = z - c->zc;
+    float u = (dx * cs + dz * sn) / c->a;
+    float w = (-dx * sn + dz * cs) / c->b;
+    float phi = atan2f(w, u);
+    float pos = (phi + (float)M_PI) / (2.0f * (float)M_PI) * LUT_N - 0.5f;
+    int i0 = (int)floorf(pos);
+    float f = pos - (float)i0;
+    int ia = ((i0 % LUT_N) + LUT_N) % LUT_N, ib = (ia + 1) % LUT_N;
+    float corr = ((float)c->lut[ia] * (1.0f - f) + (float)c->lut[ib] * f) * 0.01f;
+    return wrap180(phi / DEG2RAD + corr);
+}
+
+static float plat_mm(const cal_data_t *c, const float B[3])
+{
+    float s = 0;
+    for (int i = 0; i < 3; i++) {
+        s += (B[i] - c->center[i]) * c->axis[i];
+    }
+    const int n = c->n;
+    /* Outside the table: extrapolate with the overall slope (a flat end segment must not
+     * blow up the estimate), limited to 1 mm beyond the ends. */
+    const float slope = (c->tab_mm[n - 1] - c->tab_mm[0]) / (c->tab_sig[n - 1] - c->tab_sig[0]);
+    if (s <= c->tab_sig[0]) {
+        return fmaxf(c->tab_mm[0] + (s - c->tab_sig[0]) * slope, c->tab_mm[0] - 1.0f);
+    }
+    if (s >= c->tab_sig[n - 1]) {
+        return fminf(c->tab_mm[n - 1] + (s - c->tab_sig[n - 1]) * slope, c->tab_mm[n - 1] + 1.0f);
+    }
+    int k = 0;
+    while (k < n - 2 && s > c->tab_sig[k + 1]) {
+        k++;
+    }
+    float f = (s - c->tab_sig[k]) / (c->tab_sig[k + 1] - c->tab_sig[k]);
+    return c->tab_mm[k] + f * (c->tab_mm[k + 1] - c->tab_mm[k]);
+}
+
+/* Piecewise linear y(x), x strictly increasing; linear extrapolation with the end segments. */
+static float interp_tab(const float *x, const float *y, int n, float v)
+{
+    int k = 0;
+    if (v >= x[n - 1]) {
+        k = n - 2;
+    } else {
+        while (k < n - 2 && v > x[k + 1]) {
+            k++;
+        }
+    }
+    return y[k] + (v - x[k]) * (y[k + 1] - y[k]) / (x[k + 1] - x[k]);
+}
+
+/* ------------------------------------------------------------------ slot */
+
+typedef struct {
+    bool act;
+    bool brake;
+    float duty;
+} action_t;
+
+static void estimate(int b, br_t *r, const cal_data_t *c, const sense_sample_t *s, bool mag_ok)
+{
+    /* pressure: mean of the branch's lanes, relative to the baseline, low-passed (tau 0.3 s) */
+    float sum = 0;
+    int cnt = 0;
+    const float k = 1.0f / lps28_lsb_per_hpa();
+    for (int i = 0; i < 3; i++) {
+        int l = b * 3 + i;
+        if (!(s->p_nack & (1u << l))) {
+            sum += (float)s->p[l] * k;
+            cnt++;
+        }
+    }
+    if (cnt) {
+        float mean = sum / (float)cnt;
+        if (!r->p0_ok) {
+            r->p0_acc += mean;
+            if (++r->p0_n >= P0_FRAMES) {
+                r->p0 = (float)(r->p0_acc / r->p0_n);
+                r->p0_ok = true;
+                r->p_dc = 0;
+            }
+        } else {
+            const float a = DT / (0.3f + DT);
+            r->p_dc += a * ((mean - r->p0) - r->p_dc);
+        }
+    }
+
+    r->have_xs = r->have_xp = false;
+    if (!mag_ok) {
+        return;
+    }
+    int ls = b * 3 + SENSE_SHAFT_IDX, lp = b * 3 + SENSE_PLAT_IDX;
+    if (c->shaft_ok) {
+        float ang = shaft_angle_deg(c, s->mag[ls][0] * KB, s->mag[ls][2] * KB);
+        if (!r->est_init) {
+            r->ang_prev = r->unw = ang;
+            float xdeg = 0;
+            if (c->plat_ok) {
+                xdeg = (float)c->sign * wrap180(ang - c->top_deg);
+                if (xdeg < -90.0f) {
+                    xdeg += 360.0f;      /* stroke < 1 turn: pick the turn inside the stroke */
+                }
+            }
+            r->top_unw = r->unw - (float)c->sign * xdeg;
+            r->est_init = true;
+            r->hist_n = 0;
+        } else {
+            r->unw += wrap180(ang - r->ang_prev);
+            r->ang_prev = ang;
+        }
+        r->hist[r->hist_i] = r->unw;
+        r->hist_i = (r->hist_i + 1) % HIST_N;
+        if (r->hist_n < HIST_N) {
+            r->hist_n++;
+        }
+        if (c->plat_ok) {
+            r->x_shaft = (float)c->sign * (r->unw - r->top_unw) * DEG2RAD * R_SPOOL_MM;
+            r->have_xs = true;
+        }
+    }
+    if (c->plat_ok) {
+        float B[3] = {s->mag[lp][0] * KB, s->mag[lp][1] * KB, s->mag[lp][2] * KB};
+        r->x_plat = plat_mm(c, B);
+        r->have_xp = true;
+    }
+}
+
+static void estimate_force(br_t *r, const cal_data_t *c)
+{
+    r->have_f = false;
+    if (!c->force_ok) {
+        return;
+    }
+    if (c->f_src == 0 && c->fp_n >= 2 && r->p0_ok) {
+        r->f_est = fmaxf(0.0f, interp_tab(c->fp_x, c->fp_N, c->fp_n, r->p_dc));
+        r->have_f = true;
+    } else if (c->f_src == 1 && c->fs_n >= 2 && r->have_xs && r->have_xp) {
+        r->f_est = fmaxf(0.0f, interp_tab(c->fs_x, c->fs_N, c->fs_n, r->x_shaft - r->x_plat));
+        r->have_f = true;
+    }
+}
+
+static void control(int b, br_t *r, const cal_data_t *c, bool mag_ok, action_t *act)
+{
+    const bool cal_ok = c->shaft_ok && c->plat_ok && r->have_xs && r->have_xp;
+    float u = 0;
+    act->act = false;
+
+    if (r->mode == CTRL_FORCE && !r->have_f) {
+        r->fault |= CF_NOCAL;
+        r->mode = CTRL_IDLE;
+        r->brake_req = true;
+    }
+    if (r->mode != CTRL_IDLE && !mag_ok) {
+        r->fault |= CF_SENSOR;
+        r->mode = CTRL_IDLE;
+        r->brake_req = true;
+    } else if (r->mode != CTRL_IDLE && !cal_ok) {
+        r->fault |= CF_NOCAL;
+        r->mode = CTRL_IDLE;
+        r->brake_req = true;
+    }
+
+    if (s_guard && cal_ok) {
+        float diff = r->x_plat - r->x_shaft;            /* > 0 slack, < 0 breakaway */
+        if (-diff > s_cfg.brk) {
+            r->fault |= CF_BREAKAWAY;     /* reported in telemetry (no logging in a critical section) */
+            if (r->mode != CTRL_IDLE) {
+                r->mode = CTRL_IDLE;
+                r->brake_req = true;
+            }
+        } else if (diff > s_cfg.slack && r->mode != CTRL_RETENSION) {
+            r->fault |= CF_SLACK;
+            r->prev_mode = r->mode;
+            r->mode = CTRL_RETENSION;
+        }
+    }
+
+    bool over = (r->p0_ok && r->p_dc > s_cfg.pmax) || (r->have_f && r->f_est > s_cfg.fmax);
+    if (over && r->mode != CTRL_RELIEF) {
+        r->fault |= CF_OVERPRESS;
+        if (cal_ok) {
+            r->prev_mode = r->mode;
+            r->mode = CTRL_RELIEF;
+        } else {
+            r->mode = CTRL_IDLE;
+            r->brake_req = true;
+        }
+    }
+
+    if (s_wdt_ms && (r->mode == CTRL_POS || r->mode == CTRL_PRESS || r->mode == CTRL_FORCE) &&
+        (esp_timer_get_time() - s_last_ping) > (int64_t)s_wdt_ms * 1000) {
+        r->fault |= CF_WDT;
+        r->mode = CTRL_POS;                           /* host gone: go back to the top */
+        r->x_target = 0;
+    }
+
+    switch (r->mode) {
+    case CTRL_IDLE:
+        r->u = 0;
+        if (r->brake_req) {
+            r->brake_req = false;
+            act->act = true;
+            act->brake = true;
+        }
+        return;
+    case CTRL_RETENSION:
+        u = s_cfg.retension;
+        if (r->x_plat - r->x_shaft < s_cfg.slack * 0.3f) {
+            ctrl_mode_t back = r->prev_mode;
+            r->mode = (back == CTRL_POS || back == CTRL_PRESS || back == CTRL_FORCE) ? back : CTRL_IDLE;
+            r->x_target = r->x_shaft;
+            r->brake_req = r->mode == CTRL_IDLE;
+            u = 0;
+            if (r->mode == CTRL_IDLE) {
+                r->u = 0;
+                act->act = true;
+                act->brake = true;
+                return;
+            }
+        }
+        break;
+    case CTRL_RELIEF:
+        u = -s_cfg.relief;
+        if (r->p_dc < 0.85f * s_cfg.pmax && (!r->have_f || r->f_est < 0.85f * s_cfg.fmax)) {
+            r->mode = CTRL_IDLE;
+            r->u = 0;
+            act->act = true;
+            act->brake = true;
+            return;
+        }
+        break;
+    case CTRL_FORCE:
+    case CTRL_PRESS: {
+        float v = r->mode == CTRL_FORCE ? s_cfg.kforce * (r->f_target - r->f_est)
+                                        : s_cfg.kpress * (r->p_target - r->p_dc);
+        v = clampf(v, -s_cfg.vmax, s_cfg.vmax);
+        r->x_target = clampf(r->x_target + v * DT, 0.0f, c->travel_mm);
+    }
+        __attribute__((fallthrough));
+    case CTRL_POS: {
+        float e = r->x_target - r->x_shaft;
+        if (fabsf(e) < s_cfg.deadband) {
+            u = 0;
+        } else {
+            u = s_cfg.kp * e + (e > 0 ? s_cfg.dmin : -s_cfg.dmin);
+            u = clampf(u, -s_cfg.dmax, s_cfg.dmax);
+        }
+        break;
+    }
+    }
+
+    /* soft stroke limit */
+    if (u > 0 && r->x_shaft > c->travel_mm + 0.2f) {
+        u = 0;
+        r->fault |= CF_RANGE;
+    }
+
+    /* stall: duty applied but the shaft does not turn */
+    if (fabsf(r->u) >= s_cfg.stall_duty && r->hist_n >= HIST_N) {
+        float moved = fabsf(r->unw - r->hist[r->hist_i]);   /* oldest entry = 100 ms ago */
+        r->stall_cnt = moved < s_cfg.stall_deg ? r->stall_cnt + 1 : 0;
+        if (r->stall_cnt * SENSE_SLOT_US / 1000 >= (int)s_cfg.stall_ms) {
+            r->fault |= CF_STALL;
+            r->cool_cnt = 60;            /* 300 ms */
+            r->stall_cnt = 0;
+        }
+    } else {
+        r->stall_cnt = 0;
+    }
+    if (r->cool_cnt > 0) {
+        r->cool_cnt--;
+        u = 0;
+    }
+
+    /* slew limit (stopping is immediate) */
+    if (u == 0) {
+        r->u = 0;
+    } else {
+        r->u += clampf(u - r->u, -s_cfg.slew, s_cfg.slew);
+    }
+    act->act = true;
+    act->brake = fabsf(r->u) < 0.02f;
+    act->duty = (float)c->sign * r->u;
+}
+
+void ctrl_on_slot(sense_sample_t *s)
+{
+    for (int b = 0; b < NUM_BRANCHES; b++) {
+        br_t *r = &s_br[b];
+        const cal_data_t *c = &s_cal[b];
+        uint16_t lm = (1u << (b * 3 + SENSE_SHAFT_IDX)) | (1u << (b * 3 + SENSE_PLAT_IDX));
+        bool mag_ok = !(s->m_nack & lm);
+        action_t act = {0};
+
+        portENTER_CRITICAL(&s_mux);
+        estimate(b, r, c, s, mag_ok);
+        estimate_force(r, c);
+        control(b, r, c, mag_ok, &act);
+        s->x_shaft[b] = r->have_xs ? (int16_t)clampf(r->x_shaft * 100.0f, -32767, 32767) : INT16_MIN;
+        s->x_plat[b] = r->have_xp ? (int16_t)clampf(r->x_plat * 100.0f, -32767, 32767) : INT16_MIN;
+        s->force[b] = r->have_f ? (int16_t)clampf(r->f_est * 100.0f, -32767, 32767) : INT16_MIN;
+        s->mode[b] = (uint8_t)r->mode;
+        s->fault[b] = r->fault;
+        portEXIT_CRITICAL(&s_mux);
+
+        if (act.act && motor_is_enabled()) {
+            /* avoid re-sending identical commands every slot */
+            float d = act.brake ? 0.0f : act.duty;
+            if (!r->applied_valid || fabsf(d - r->applied) > 0.004f) {
+                if (act.brake) {
+                    motor_brake(b);
+                } else {
+                    motor_set_duty(b, act.duty);
+                }
+                r->applied = d;
+                r->applied_valid = true;
+            }
+        }
+        float md = 0;
+        motor_get_state(b, &md);
+        s->duty[b] = (int8_t)lroundf(md * 100.0f);
+    }
+}
+
+/* ------------------------------------------------------------------ commands */
+
+static esp_err_t set_mode(int b, ctrl_mode_t m, float target)
+{
+    if (b < 0 || b >= NUM_BRANCHES) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_err_t err = ESP_OK;
+    portENTER_CRITICAL(&s_mux);
+    br_t *r = &s_br[b];
+    const cal_data_t *c = &s_cal[b];
+    if (m == CTRL_IDLE) {
+        r->mode = CTRL_IDLE;
+        r->brake_req = true;
+        r->applied_valid = false;
+    } else if (!(c->shaft_ok && c->plat_ok)) {
+        err = ESP_ERR_INVALID_STATE;          /* no calibration */
+    } else if (m == CTRL_FORCE && !r->have_f) {
+        err = ESP_ERR_NOT_SUPPORTED;          /* no force calibration (or estimate unavailable) */
+    } else if (r->fault & CF_BREAKAWAY) {
+        err = ESP_ERR_NOT_ALLOWED;            /* clear first */
+    } else if (m == CTRL_PRESS && !r->p0_ok) {
+        err = ESP_ERR_NOT_FINISHED;           /* baseline not captured yet */
+    } else {
+        if (m == CTRL_POS) {
+            r->x_target = clampf(target, 0.0f, c->travel_mm);
+        } else {
+            if (m == CTRL_FORCE) {
+                r->f_target = clampf(target, 0.0f, s_cfg.fmax * 0.95f);
+            } else {
+                r->p_target = clampf(target, 0.0f, s_cfg.pmax * 0.95f);
+            }
+            r->x_target = r->have_xs ? clampf(r->x_shaft, 0.0f, c->travel_mm) : 0.0f;
+        }
+        r->mode = m;
+        r->applied_valid = false;
+    }
+    portEXIT_CRITICAL(&s_mux);
+    s_last_ping = esp_timer_get_time();
+    return err;
+}
+
+esp_err_t ctrl_idle(int b) { return set_mode(b, CTRL_IDLE, 0); }
+esp_err_t ctrl_pos(int b, float mm) { return set_mode(b, CTRL_POS, mm); }
+esp_err_t ctrl_press(int b, float hpa) { return set_mode(b, CTRL_PRESS, hpa); }
+esp_err_t ctrl_force(int b, float n) { return set_mode(b, CTRL_FORCE, n); }
+
+void ctrl_clear(int b)
+{
+    if (b >= 0 && b < NUM_BRANCHES) {
+        portENTER_CRITICAL(&s_mux);
+        s_br[b].fault = 0;
+        portEXIT_CRITICAL(&s_mux);
+    }
+}
+
+void ctrl_release_branch(int b)
+{
+    if (b >= 0 && b < NUM_BRANCHES) {
+        portENTER_CRITICAL(&s_mux);
+        s_br[b].mode = CTRL_IDLE;
+        s_br[b].u = 0;
+        s_br[b].applied_valid = false;
+        portEXIT_CRITICAL(&s_mux);
+    }
+}
+
+void ctrl_all_idle(void)
+{
+    for (int b = 0; b < NUM_BRANCHES; b++) {
+        ctrl_release_branch(b);
+    }
+}
+
+void ctrl_link_lost(void)
+{
+    for (int b = 0; b < NUM_BRANCHES; b++) {
+        ctrl_mode_t m = s_br[b].mode;
+        if (m == CTRL_POS || m == CTRL_PRESS || m == CTRL_FORCE) {
+            ctrl_pos(b, 0.0f);
+        }
+    }
+}
+
+void ctrl_zero(void)
+{
+    portENTER_CRITICAL(&s_mux);
+    for (int b = 0; b < NUM_BRANCHES; b++) {
+        s_br[b].p0_ok = false;
+        s_br[b].p0_acc = 0;
+        s_br[b].p0_n = 0;
+    }
+    portEXIT_CRITICAL(&s_mux);
+}
+
+void ctrl_guard(bool on) { s_guard = on; }
+bool ctrl_guard_enabled(void) { return s_guard; }
+void ctrl_set_wdt(uint32_t ms) { s_wdt_ms = ms; s_last_ping = esp_timer_get_time(); }
+uint32_t ctrl_get_wdt(void) { return s_wdt_ms; }
+void ctrl_ping(void) { s_last_ping = esp_timer_get_time(); }
+
+void ctrl_get_status(int b, ctrl_status_t *st)
+{
+    memset(st, 0, sizeof(*st));
+    if (b < 0 || b >= NUM_BRANCHES) {
+        return;
+    }
+    portENTER_CRITICAL(&s_mux);
+    const br_t *r = &s_br[b];
+    st->mode = r->mode;
+    st->fault = r->fault;
+    st->cal_shaft = s_cal[b].shaft_ok;
+    st->cal_plat = s_cal[b].plat_ok;
+    st->have_xs = r->have_xs;
+    st->have_xp = r->have_xp;
+    st->x_shaft = r->x_shaft;
+    st->x_plat = r->x_plat;
+    st->x_target = r->x_target;
+    st->p_dc = r->p_dc;
+    st->p_target = r->p_target;
+    st->p0 = r->p0;
+    st->p0_ok = r->p0_ok;
+    st->travel_mm = s_cal[b].travel_mm;
+    st->cal_force = s_cal[b].force_ok;
+    st->have_f = r->have_f;
+    st->f_est = r->f_est;
+    st->f_target = r->f_target;
+    portEXIT_CRITICAL(&s_mux);
+    motor_get_state(b, &st->duty);
+}
+
+const char *ctrl_mode_name(ctrl_mode_t m)
+{
+    static const char *n[] = {"idle", "pos", "press", "retension", "relief", "force"};
+    return (unsigned)m < 6 ? n[m] : "?";
+}
+
+esp_err_t ctrl_param_set(const char *name, float v)
+{
+    for (size_t i = 0; i < sizeof(s_params) / sizeof(s_params[0]); i++) {
+        if (!strcasecmp(name, s_params[i].name)) {
+            if (v < s_params[i].lo || v > s_params[i].hi) {
+                return ESP_ERR_INVALID_SIZE;
+            }
+            *s_params[i].v = v;
+            return ESP_OK;
+        }
+    }
+    return ESP_ERR_NOT_FOUND;
+}
+
+int ctrl_params_format(char *buf, size_t n)
+{
+    int w = 0;
+    for (size_t i = 0; i < sizeof(s_params) / sizeof(s_params[0]) && (size_t)w < n; i++) {
+        w += snprintf(buf + w, n - w, "%s%s=%g", i ? " " : "", s_params[i].name, (double)*s_params[i].v);
+    }
+    return w;
+}
+
+/* ------------------------------------------------------------------ calibration */
+
+static void cal_save(int b)
+{
+    nvs_handle_t h;
+    if (nvs_open("cal", NVS_READWRITE, &h) != ESP_OK) {
+        ESP_LOGE(TAG, "nvs open failed");
+        return;
+    }
+    cal_blob_t blob = {.magic = CAL_MAGIC, .size = sizeof(cal_data_t), .d = s_cal[b]};
+    char key[8];
+    snprintf(key, sizeof(key), "br%c", 'A' + b);
+    esp_err_t err = nvs_set_blob(h, key, &blob, sizeof(blob));
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "nvs save %s: %s", key, esp_err_to_name(err));
+    }
+}
+
+static void cal_load(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("cal", NVS_READONLY, &h) != ESP_OK) {
+        return;
+    }
+    for (int b = 0; b < NUM_BRANCHES; b++) {
+        static cal_blob_t blob;
+        size_t len = sizeof(blob);
+        char key[8];
+        snprintf(key, sizeof(key), "br%c", 'A' + b);
+        if (nvs_get_blob(h, key, &blob, &len) == ESP_OK && len == sizeof(blob) &&
+            blob.magic == CAL_MAGIC && blob.size == sizeof(cal_data_t)) {
+            s_cal[b] = blob.d;
+            ESP_LOGI(TAG, "%c: calibration loaded (shaft %d, platform %d)", 'A' + b,
+                     s_cal[b].shaft_ok, s_cal[b].plat_ok);
+        }
+    }
+    nvs_close(h);
+}
+
+/* Staging: the first upload command of a session copies the active set; each part
+ * (shaft / platform / force) that is uploaded is validated on commit, the others are kept. */
+static cal_data_t *stage(int b)
+{
+    if (!s_staging[b]) {
+        s_stage[b] = s_cal[b];
+        s_up_shaft[b] = s_up_plat[b] = s_up_force[b] = false;
+        s_staging[b] = true;
+    }
+    return &s_stage[b];
+}
+
+esp_err_t ctrl_cal_shaft(int b, float xc, float zc, float a, float bb, float rot)
+{
+    if (b < 0 || b >= NUM_BRANCHES || a <= 0 || bb <= 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    cal_data_t *c = stage(b);
+    c->xc = xc;
+    c->zc = zc;
+    c->a = a;
+    c->b = bb;
+    c->rot = rot;
+    s_up_shaft[b] = true;
+    memset(s_stage_lut[b], 0, sizeof(s_stage_lut[b]));
+    return ESP_OK;
+}
+
+esp_err_t ctrl_cal_lut(int b, int start, const int16_t *v, int n)
+{
+    if (b < 0 || b >= NUM_BRANCHES || start < 0 || start + n > LUT_N || !s_up_shaft[b]) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    for (int i = 0; i < n; i++) {
+        s_stage[b].lut[start + i] = v[i];
+        s_stage_lut[b][(start + i) / 32] |= 1u << ((start + i) % 32);
+    }
+    return ESP_OK;
+}
+
+esp_err_t ctrl_cal_plat(int b, int sign, const float axis[3], const float center[3],
+                        float top_deg, float travel_mm, int n)
+{
+    if (b < 0 || b >= NUM_BRANCHES || (sign != 1 && sign != -1) || n < 2 || n > TAB_MAX || travel_mm <= 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    cal_data_t *c = stage(b);
+    c->sign = (int8_t)sign;
+    memcpy(c->axis, axis, sizeof(c->axis));
+    memcpy(c->center, center, sizeof(c->center));
+    c->top_deg = top_deg;
+    c->travel_mm = travel_mm;
+    c->n = (uint8_t)n;
+    s_up_plat[b] = true;
+    s_stage_tab[b] = 0;
+    return ESP_OK;
+}
+
+esp_err_t ctrl_cal_tab(int b, int start, const float *mm, const float *sig, int n)
+{
+    if (b < 0 || b >= NUM_BRANCHES || !s_up_plat[b] || start < 0 || start + n > s_stage[b].n) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    for (int i = 0; i < n; i++) {
+        s_stage[b].tab_mm[start + i] = mm[i];
+        s_stage[b].tab_sig[start + i] = sig[i];
+        s_stage_tab[b] |= 1ull << (start + i);
+    }
+    return ESP_OK;
+}
+
+esp_err_t ctrl_cal_force(int b, int src, int np, int ns)
+{
+    if (b < 0 || b >= NUM_BRANCHES || (src != 0 && src != 1) || np < 0 || np > FT_MAX || ns < 0 ||
+        ns > FT_MAX || (np < 2 && ns < 2)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    cal_data_t *c = stage(b);
+    c->f_src = (uint8_t)src;
+    c->fp_n = (uint8_t)np;
+    c->fs_n = (uint8_t)ns;
+    s_up_force[b] = true;
+    s_stage_fp[b] = s_stage_fs[b] = 0;
+    return ESP_OK;
+}
+
+esp_err_t ctrl_cal_force_off(int b)
+{
+    if (b < 0 || b >= NUM_BRANCHES) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    portENTER_CRITICAL(&s_mux);
+    s_cal[b].force_ok = 0;              /* e.g. before a new force calibration */
+    if (s_br[b].mode == CTRL_FORCE) {
+        s_br[b].mode = CTRL_IDLE;
+        s_br[b].brake_req = true;
+    }
+    portEXIT_CRITICAL(&s_mux);
+    cal_save(b);
+    return ESP_OK;
+}
+
+esp_err_t ctrl_cal_ftab(int b, bool stretch, int start, const float *x, const float *f, int n)
+{
+    if (b < 0 || b >= NUM_BRANCHES || !s_up_force[b]) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    cal_data_t *c = &s_stage[b];
+    int max = stretch ? c->fs_n : c->fp_n;
+    if (start < 0 || start + n > max) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    for (int i = 0; i < n; i++) {
+        (stretch ? c->fs_x : c->fp_x)[start + i] = x[i];
+        (stretch ? c->fs_N : c->fp_N)[start + i] = f[i];
+        (stretch ? &s_stage_fs[b] : &s_stage_fp[b])[0] |= 1u << (start + i);
+    }
+    return ESP_OK;
+}
+
+static bool increasing(const float *x, int n)
+{
+    for (int i = 1; i < n; i++) {
+        if (!(x[i] > x[i - 1])) {
+            return false;
+        }
+    }
+    return n >= 2;
+}
+
+static uint32_t mask_n(int n) { return n >= 32 ? 0xFFFFFFFFu : ((1u << n) - 1u); }
+
+esp_err_t ctrl_cal_commit(int b, char *why, size_t n)
+{
+    if (b < 0 || b >= NUM_BRANCHES) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_staging[b]) {
+        snprintf(why, n, "nothing uploaded");
+        return ESP_ERR_INVALID_STATE;
+    }
+    cal_data_t *c = &s_stage[b];
+    int w = 0;
+    bool fail = false;
+    if (s_up_shaft[b]) {
+        bool lut_full = true;
+        for (int i = 0; i < LUT_N / 32; i++) {
+            lut_full &= s_stage_lut[b][i] == 0xFFFFFFFFu;
+        }
+        c->shaft_ok = lut_full;
+        fail |= !lut_full;
+        w += snprintf(why + w, n - w, "shaft:%s ", lut_full ? "ok" : "LUT_INCOMPLETE");
+    }
+    if (s_up_plat[b]) {
+        bool full = s_stage_tab[b] == ((c->n == 64) ? ~0ull : ((1ull << c->n) - 1));
+        bool mono = full && increasing(c->tab_sig, c->n);
+        c->plat_ok = mono;
+        fail |= !mono;
+        w += snprintf(why + w, n - w, "platform:%s ", !full ? "TABLE_INCOMPLETE" : mono ? "ok" : "NOT_MONOTONIC");
+    }
+    if (s_up_force[b]) {
+        bool okp = c->fp_n < 2 || (s_stage_fp[b] == mask_n(c->fp_n) && increasing(c->fp_x, c->fp_n));
+        bool oks = c->fs_n < 2 || (s_stage_fs[b] == mask_n(c->fs_n) && increasing(c->fs_x, c->fs_n));
+        bool src = (c->f_src == 0 ? c->fp_n : c->fs_n) >= 2;
+        c->force_ok = okp && oks && src;
+        fail |= !c->force_ok;
+        w += snprintf(why + w, n - w, "force:%s ", c->force_ok ? "ok" : !src ? "NO_TABLE_FOR_SOURCE" : "BAD_TABLE");
+    }
+    if (s_up_shaft[b] && !s_up_plat[b] && c->plat_ok) {
+        c->plat_ok = 0;                        /* new shaft frame: the old platform table no longer matches */
+        w += snprintf(why + w, n - w, "platform:INVALIDATED(re-run) ");
+    }
+    c->plat_ok = c->plat_ok && c->shaft_ok;    /* platform positions need the calibrated shaft frame */
+    snprintf(why + w, n - w, "-> shaft=%d platform=%d force=%d", c->shaft_ok, c->plat_ok, c->force_ok);
+    s_staging[b] = false;
+    if (fail) {
+        return ESP_ERR_INVALID_STATE;          /* nothing changes on the device */
+    }
+    portENTER_CRITICAL(&s_mux);
+    s_cal[b] = *c;
+    s_br[b].est_init = false;
+    s_br[b].mode = CTRL_IDLE;
+    portEXIT_CRITICAL(&s_mux);
+    cal_save(b);
+    return ESP_OK;
+}
+
+esp_err_t ctrl_cal_clear(int b)
+{
+    if (b < 0 || b >= NUM_BRANCHES) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    portENTER_CRITICAL(&s_mux);
+    memset(&s_cal[b], 0, sizeof(s_cal[b]));
+    s_br[b].est_init = false;
+    s_br[b].mode = CTRL_IDLE;
+    portEXIT_CRITICAL(&s_mux);
+    s_staging[b] = false;
+    cal_save(b);
+    return ESP_OK;
+}
+
+int ctrl_cal_format(int b, char *buf, size_t n)
+{
+    if (b < 0 || b >= NUM_BRANCHES) {
+        return snprintf(buf, n, "bad branch");
+    }
+    const cal_data_t *c = &s_cal[b];
+    return snprintf(buf, n, "shaft=%d xc=%.3f zc=%.3f a=%.3f b=%.3f rot=%.4f platform=%d sign=%d "
+                            "top_deg=%.2f travel_mm=%.3f n=%d force=%d src=%s fp_n=%d fs_n=%d "
+                            "fp_max=%.2fN@%.1fhPa fs_max=%.2fN@%.3fmm",
+                    c->shaft_ok, c->xc, c->zc, c->a, c->b, c->rot, c->plat_ok, c->sign, c->top_deg,
+                    c->travel_mm, c->n, c->force_ok, c->f_src ? "stretch" : "pressure", c->fp_n, c->fs_n,
+                    c->fp_n ? c->fp_N[c->fp_n - 1] : 0, c->fp_n ? c->fp_x[c->fp_n - 1] : 0,
+                    c->fs_n ? c->fs_N[c->fs_n - 1] : 0, c->fs_n ? c->fs_x[c->fs_n - 1] : 0);
+}
+
+esp_err_t ctrl_init(void)
+{
+    cal_load();
+    s_last_ping = esp_timer_get_time();
+    sense_set_slot_cb(ctrl_on_slot);
+    return ESP_OK;
+}

@@ -1,4 +1,4 @@
-# Firmware Implementation Plan
+# Firmware Design and Status
 
 ESP-IDF v6.0.x, C, target esp32s3. Host tools in Python (`Tools/`).
 
@@ -6,171 +6,207 @@ ESP-IDF v6.0.x, C, target esp32s3. Host tools in Python (`Tools/`).
 
 ```
 main/
-  app_main.c       init order, safe states first
-  sys.c            rail on/off sequences, battery + LED supervisor, deep sleep
-  sense.c          slot-scheduled sampling engine (core 1, GPTimer)
-  stream.c         ASCII sample stream to the active transport
-  proto.c          common ASCII command set (USB now, TCP later)
+  app_main.c       init order: safe pins -> flip-wake decision -> drivers -> tasks
+  flip.c           flip-to-wake gesture state machine (RTC memory)
+  sys.c            rail sequences, battery, LED table, automatic deep sleep
+  sense.c          fixed 200 Hz sampling engine (core 1, GPTimer)
+  ctrl.c           per-branch estimation, position/pressure control, safety guards, calibration (NVS)
+  stream.c         ASCII sample stream to the transport that started it
+  proto.c          common ASCII command set
   console_usb.c    USB-Serial-JTAG transport
+  link_wifi.c      WiFi STA + mDNS + TCP transport (port 3333)
 components/
   board/           pin map, safe pin states, rail switch, deep sleep entry
   pbus/            9-lane parallel bit-banged I2C, 100 kHz, shared SCL
   lps28dfw/        pressure, lane-parallel, broadcast one-shot trigger
   tmag5273/        3D Hall, lane-parallel
-  imu/             LSM6DSO on hardware I2C
+  imu/             LSM6DSO (stream mode, flip-wake mode)
   motor/           TMI8118 over MCPWM, 20 kHz
   battery/         BATT_GATE pulse + ADC
   leds/            LEDC pattern engine
-  (next) branch/   per-branch control + safety, calib/ LUTs in NVS, link_wifi/
 Tools/
-  pulsesensor/     python lib (transport, protocol, stream parser)
-  ps_gui.py        control panel: status, settings, motors, live plots, recording, console
-  ps_term.py       text console        ps_bringup.py  automated board check
-  ps_record.py     headless CSV recording
+  pulsesensor/     link (serial + TCP), calib (math), calrun (procedures + upload)
+  ps_gui.py        control panel: live plots, control, motors, calibration, recording, console
+  ps_term.py       text console    ps_bringup.py  board check    ps_record.py  CSV recorder
+  tests/           calibration math, simulated device, host-compiled firmware control test
 ```
 
-### Cores and tasks
+| Task      | Core | Prio  | Trigger | Job |
+|-----------|------|-------|---------|-----|
+| `sense`   | 1    | max-2 | GPTimer 5 ms (ISR on core 1) | sampling slot + control loop |
+| `stream`  | 0    | 6     | queue   | format frames → transport |
+| `con_usb` | 0    | 5     | USB RX  | commands |
+| `tcp_srv` | 0    | 5     | socket  | commands over WiFi |
+| `sys`     | any  | 3     | 1 s     | battery, LEDs, sleep decisions |
+| `leds`    | any  | 2     | 20 ms   | LED patterns |
+| WiFi/lwIP | 0    | —     | —       | |
 
-| Task      | Core | Prio | Trigger | Job |
-|-----------|------|------|---------|-----|
-| `sense`   | 1    | max-2| GPTimer 5 ms (ISR on core 1) | slot schedule below; later also the motor control loop |
-| `stream`  | 0    | 6    | queue   | format frames → transport |
-| `con_usb` | 0    | 5    | USB RX  | command parser |
-| `sys`     | any  | 3    | 1 s     | battery, LEDs, (later) timeouts and sleep |
-| `leds`    | any  | 2    | 20 ms   | LED patterns |
-| WiFi      | 0    | —    | —       | (phase 9) |
-
-### Parallel I2C timing
+## 2. Parallel I²C timing
 
 100 kHz, 4 quarter slots of 2.5 µs per bit (SDA changes in the middle of SCL low). Each
-START/byte/STOP runs with interrupts masked on core 1, and every edge is timed from the CPU
-cycle counter, so the clock inside a byte is square with jitter in the tens of ns. Between
-bytes there is a short gap (as with hardware masters). A timer interrupt every 2.5 µs is
-not used: ISR entry/exit on the S3 is ~1 µs, which would load the core about the same and
-add jitter. If more bus speed is needed one day, the next step is the LCD_CAM parallel
-peripheral with DMA, not interrupts.
+START/byte/STOP runs with interrupts masked on core 1, and every edge is timed from the
+CPU cycle counter, so the clock inside a byte is square. `i2c freq 200000` can be tried
+(not standard, but supported by these sensors). If more is ever needed, the next step is
+the LCD_CAM parallel peripheral with DMA, not interrupts.
 
-### Sampling: reserved slots
+## 3. Sampling: fixed 200 Hz, identical slots
 
-GPTimer ticks every **5 ms** (slot). A pressure frame = N slots; rate is configurable,
-**default 50 Hz** (N = 4). Fixed order inside the slots:
+GPTimer ticks every 5 ms. Every slot does exactly the same work in the same order, so bus
+activity is constant and reproducible:
 
-| Slot | Action | Bus time @100 kHz |
-|------|--------|-------------------|
-| 0, first thing after the timer edge | **pressure trigger** (broadcast one-shot, all 9 sensors) | ~0.3 ms |
-| every slot | 6 × TMAG5273 (X, Y, Z, angle) → motor control | ~1.1 ms |
-| 0 | LSM6DSO (hardware I2C) | ~0.4 ms |
-| N−1 | pressure read (this frame's conversion) → frame published | ~0.9 ms |
+| # | Action | Bus time @100 kHz |
+|---|--------|-------------------|
+| 1 | read 9 × LPS28DFW (conversion started in the previous slot) | ~0.9 ms |
+| 2 | **trigger** all 9 (one broadcast write; fixed offset from the timer edge) | ~0.3 ms |
+| 3 | read 6 × TMAG5273 (X, Y, Z, angle) | ~1.1 ms |
+| 4 | LSM6DSO (hardware I²C) | ~0.4 ms |
+| 5 | control loop, publish frame | < 0.05 ms |
+|   | **total** | **~2.7 ms of 5 ms** |
 
-- The trigger is always the first bus action after the hardware timer edge, so the
-  pressure sampling period is set by the timer: exactly 20.000 ms at 50 Hz. The trigger
-  instant is the frame timestamp. `sense stats` reports `max_jitter_us` to verify it.
-- All 9 sensors convert from the same write, so samples are simultaneous across the 3×3 matrix.
-- Worst slot ≈ 2.3 ms of 5 ms. If a slot ever overruns, `missed_slots` counts it and the
-  slot numbering stays locked to the timer.
-- At 200 Hz (N = 1) the read moves to the start of the slot, before the trigger
-  (`p_delay_frames=1` in the stream header).
-- Lower rates allow more averaging: at 50 Hz the conversion has 15 ms, so the default is
-  AVG = 16. If `press` reports `stale`, the conversion did not finish in time.
-- LPS28DFW range: 4060 hPa by default (2048 LSB/hPa), because it reads absolute pressure
-  (ambient + pressing). `sense press 1260 16` doubles the resolution if DC stays low.
+- Frame timestamp = trigger instant of the pressure it carries. The magnetic data is
+  ~1.2 ms after the next trigger (`m_t_us` internally).
+- `sense stats` reports `missed_slots`, `max_slot_us` and `max_jitter_us` (trigger
+  deviation from the ideal 5 ms grid).
+- Pressure averaging defaults to 8 (the conversion must finish within one slot; `stale`
+  flags show it if not). Range 4060 hPa (absolute: ambient + pressing).
+- Lower rates: decimate **on the host with filtering**. The firmware's `stream on <div>`
+  only subsamples (no filter), so keep it for low-bandwidth links.
 
-Sampling rate and the pulse (for the lab):
-- The CGC method compares the waveform at 3 positions × 3 hold-down depths. What matters
-  is **amplitude vs applied pressure** and **waveform shape**; timing between positions is
-  secondary. All 9 sensors are sampled at the same instant, so any inter-position timing
-  analysis has zero skew.
-- The pulse spectrum reaches ~15-20 Hz, and features such as the dicrotic notch are
-  10-30 ms wide. 50 SPS (Nyquist 25 Hz) is borderline, and the sensor averages only
-  over its few-ms conversion, so content above 25 Hz (motor vibration, tremor) can alias.
-- Recommendation: record lab data at **200 Hz** (sensor maximum, fits the bus) and
-  filter/decimate on the host. 50 Hz is fine for live viewing.
-- Transit time Cun→Chi (36.8 mm at ~6-12 m/s) is ~3-6 ms. If ever needed, it comes from
-  cross-correlation of simultaneous samples, not from staggered sampling.
+Sampling rate and the pulse (for the lab): CGC compares the waveform at 3 positions ×
+3 hold-down depths. What matters is amplitude vs applied pressure and waveform shape.
+The pulse spectrum reaches ~15–20 Hz, so 200 Hz with host-side filtering avoids aliasing
+(motor vibration, tremor). All 9 sensors are sampled at the same instant, so any
+inter-position timing analysis (transit time Cun→Chi ≈ 3–6 ms) has zero skew.
 
-## 2. Mechanics that shape the control (per branch)
+## 4. Mechanics that shape the control (per branch)
 
-- Spool Ø4 mm → 12.6 mm of cord per output turn. Full platform travel is 6.4 mm, so
-  **~0.51 turn (~183°)** covers the whole stroke. With 531:1 reduction that's ~272
-  motor turns. No multi-turn bookkeeping is needed in operation; firmware still unwraps
-  the angle continuously for safety.
-- The motor can only **pull** (tension). Release relies on the return magnet.
-- Shaft magnet is next to the sensor (not on-axis), and the rotation plane is **XZ**. The
-  on-chip CORDIC angle will be non-linear → LUT.
+- Spool Ø4 mm → 12.6 mm of cord per output turn. Full travel 6.4 mm ≈ 0.51 turn (~183°),
+  531:1 gear motor.
+- The motor can only pull. Release relies on the return magnets (right, vertical).
+- Shaft TMAG on the arm's sensor PCB (SDA1), beside the shaft magnet, rotation plane XZ
+  (non-linear → calibration LUT). Platform TMAG on the main PCB (**SDA3**), sees a magnet on
+  the arm. Lane positions are defined once in `main/sense.h` (`SENSE_SHAFT_IDX`, `SENSE_PLAT_IDX`).
+- Protection platform (cord anchor) is held by 2 magnets (left, horizontal) and lifts only
+  under overload.
 
-## 3. Calibration (phase 7)
+## 5. Calibration
 
-### 3.1 Shaft angle (cord NOT assembled)
+Host side: GUI **Calibration** tab → `pulsesensor/calrun.py` (procedure) and
+`pulsesensor/calib.py` (math). Results go to `Tools/calib/<branch>_<type>_<date>.json`.
+"Upload latest to device" sends `cal` commands; `cal <b> commit` validates and stores
+them in NVS.
 
-1. Run the motor at a constant duty (several turns; unloaded the output speed is
-   constant, and the TMAG sample rate is far above the rotation rate).
-2. Record raw X, Z (and Y) at 200 Hz for N full turns, in both directions.
-3. Host: fit the ellipse/offset of (X, Z), compute the raw phase φ = atan2. True angle is
-   θ = 360°·(t − t₀)/T_turn. Average over turns (gear ripple is at motor-side frequencies
-   and averages out). Build the LUT φ → θ (e.g. 256 points) and check that φ is monotonic.
-4. Store in NVS: offsets/gains + LUT. Firmware computes θ at 200 Hz.
+**Shaft (cord removed).** Constant duty, several turns, both directions, 200 Hz.
+Ellipse fit of (X, Z) → raw phase φ. The speed of each run, its offset and the
+non-linearity are fitted jointly. The 256-bin table is averaged over all turns. Runs with
+< 1 turn or a non-monotonic angle are rejected. Synthetic test: a 31° p-p non-linearity
+corrects to 0.25° rms.
 
-Implemented on the host: GUI **Calibration** tab → `pulsesensor/calrun.py` (procedure) +
-`pulsesensor/calib.py` (math). The speed of each run, its offset and the non-linearity are
-fitted jointly (a non-integer number of turns would otherwise bias the speed). The table is
-a 256-bin average over all turns. Runs with < 1 turn or a non-monotonic angle are rejected.
-Results go to `Tools/calib/<branch>_shaft_<date>.json`. Tested on synthetic data:
-a 31° p-p non-linearity is corrected to 0.25° rms (`Tools/tests`).
+**Platform (cord attached, start released at the top).** Tension direction is
+auto-detected. The motor jogs down until the shaft stalls at the stop (low duty limits
+the force), then up until slack (the arm stops following), then winds back. Slack samples
+are excluded, and the top (x = 0) is where the arm starts to move. The table maps the
+platform field (projected on its main axis) to cord travel.
 
 Open check (yours): lift the protection platform by hand with the motor stopped and see
-whether φ moves. If it does, the breakaway magnets disturb the shaft sensor and we'll
-need a correction (e.g. a 2-D table, or compensation from the platform sensor).
+whether the shaft angle moves (stray field from the protection magnets).
 
-### 3.2 Platform height (cord assembled, protection platform not lifted)
+## 6. Control and safety (`ctrl.c`, 200 Hz)
 
-1. Move slowly from the top to the bottom of the stroke and back, using the calibrated θ.
-2. Record platform TMAG X, Y, Z vs θ.
-3. Store the table θ → expected platform field (B_x, B_y, B_z). Its inverse gives the
-   measured cord position from the platform sensor alone.
+Estimates per branch: `x_shaft` (cord position from the calibrated shaft angle, unwrapped;
+the stroke < 1 turn picks the right turn at boot), `x_plat` (from the platform table,
+extrapolation limited to ±1 mm), `p_dc` (mean of the 3 sensors relative to a baseline
+captured at start / `ctrl zero`, low-passed τ = 0.3 s).
 
-Implemented as host-side jog steps at 200 Hz sampling:
-- tension direction auto-detected (from the released top, only the tension direction
-  moves the arm)
-- down sweep until the shaft stalls at the bottom stop (low duty limits the stall force)
-- up sweep until the arm stops following (slack), then wind back until it moves again
-- slack samples are excluded from the table
-- the result shows travel, sensitivity (mT/mm), monotonicity and down/up hysteresis
+| Mode | Behavior |
+|------|----------|
+| `idle` | control does not drive the motor; manual jogs allowed |
+| `pos <mm>` | P control on `x_shaft` with friction offset, duty limit and slew |
+| `press <hPa>` | moves the position target at a rate ∝ pressure error (max `vmax`) |
+| `retension` (auto) | slack detected → wind until shaft and platform agree, then resume |
+| `relief` (auto) | pressure > `pmax` or force > `fmax` → release until 85 %, then idle |
+| `force <N>` | like `press`, on the calibrated force estimate (`kforce`, `fmax`) |
 
-This yields two independent estimates of the same cord position:
+Guards (+ = cord wound / platform toward the wrist):
 
-- `x_shaft` = position from the shaft angle (what the motor has wound)
-- `x_plat` = position from the platform sensor (where the platform actually is)
+| Guard | Signature | Action |
+|-------|-----------|--------|
+| slack | `x_plat − x_shaft > slack` (0.3 mm) | `retension` |
+| breakaway | `x_shaft − x_plat > brk` (1.0 mm) | brake, latch (refuse motion until `ctrl <b> clear`) |
+| overload | `p_dc > pmax` (300 hPa) or force > `fmax` (8 N) | `relief` (or brake if uncalibrated) |
+| stall | duty ≥ 25 % and < 0.5° in 100 ms for 400 ms | back off 300 ms, flag |
+| stroke | `x_shaft > travel + 0.2 mm` while winding | stop winding, flag |
+| link lost | WiFi client disconnects | branches in pos/press go to 0 mm |
+| watchdog | `ctrl wdt <ms>` without `ping`/`ctrl` | branches in pos/press go to 0 mm |
 
-## 4. Safety rules (firmware-enforced, independent of the host)
+**Force.** Estimated from the pressure DC or from the cord stretch `x_shaft − x_plat`.
+Both tables come from the scale calibration (see [Measurement.md](Measurement.md)).
+Calibration upload is staged per part: shaft, platform and force can each be uploaded alone.
+On commit the uploaded parts are validated and the others are kept, except that a new shaft
+invalidates the platform table (different angle frame). `cal <b> force off` disables the
+force calibration (done automatically before a new force calibration run).
 
-Sign convention: + = cord wound / platform toward the wrist.
+All gains and thresholds can be changed at runtime with `ctrl set <name> <value>`
+(`ctrl params`). **The thresholds must be checked on hardware.** Slack and breakaway
+must sit above the real cord/structure stretch at maximum force, so watch
+`x_plat − x_shaft` in the GUI Control tab while pressing.
 
-| Situation | Signature | Action |
-|-----------|-----------|--------|
-| Pressing on skin (normal) | tension commanded, `x_shaft` and `x_plat` both barely move, pressure DC rises | allowed, limited by max pressure / duty / time |
-| **Slack**: platform held down while releasing | release commanded, `x_shaft` decreases, `x_plat` does not follow (`x_plat − x_shaft` > thr) | stop releasing, wind back (tension direction) until `x_shaft ≈ x_plat` |
-| **Breakaway**: protection platform lifted | `x_plat` moves up with `x_shaft` constant (`x_shaft − x_plat` > thr) | stop motor, latch fault, report |
-| Stall | duty applied, θ not moving for N ms | stop, report (normal near max force; limit time) |
+Verified on the PC: `Tools/tests/host` compiles the unmodified `ctrl.c` against stubs and
+runs 15 closed-loop scenarios against a plant model. The calibration comes from the real
+Python pipeline (`tests/gen_cal_cmds.py`). Scenarios: position, release, pressure on skin,
+slack/re-tension, breakaway latch, overpressure relief, stall at an early stop without a
+false breakaway, force control from pressure and from stretch (with a scale-style
+calibration in the simulation), force overload relief, partial calibration uploads. It also
+showed that the stretch estimator needs a compliant structure, that the old force
+calibration must be off during a new one, and that `brk` must exceed the normal stretch. This test found two host/firmware convention bugs before hardware
+(table printing precision, flat table start), both fixed.
 
-Plus: rail off → all motor inputs and SCL low. Max duty, ramped duty, soft stroke limits
-from calibration, max DC pressure per branch, and a host-link watchdog while motors are active.
+## 7. Power, wake and LEDs
 
-## 5. Phases
+- Deep sleep after **5 min** with no USB, no host (USB commands in the last 30 s or a WiFi
+  client) and no stream (`power timeout <s>`, 0 = never). Below 3.3 V for 10 s without USB:
+  shutdown.
+- Wake: USB insertion (always boots) or the **flip gesture** face up → face down → face up
+  within 1 s. LSM6DSO 6D orientation interrupt, latched on INT1. Each intermediate wake
+  only reads the orientation and sleeps again within a few ms. The face-down step arms a
+  1.2 s timer that cancels a half-done gesture. Bootloader image validation is skipped on
+  deep-sleep wakes for speed. The "face up" axis (Z+) is set in `main/flip.c`.
+- LEDs:
+
+| Condition | LED |
+|-----------|-----|
+| USB, charging (< 4.1 V) | red breathing |
+| USB, charged, no host | green breathing |
+| no host / host connected / streaming | steady / blink / flash |
+| ... with V_BAT < 3.5 V and no USB | same patterns in red |
+
+## 8. WiFi
+
+`wifi set <ssid> <pass>` (over USB) stores the credentials in NVS and connects. The device
+appears as `pulsesensor.local`, and the TCP server on port 3333 speaks exactly the USB
+protocol. Host: `Device("tcp://pulsesensor.local:3333")`, or type that address in the GUI.
+Power save is off while a client is connected. Stream at 200 Hz ≈ 70 KB/s.
+
+## 9. Status
 
 | # | Phase | State |
 |---|-------|-------|
-| 0–1 | Skeleton, safe states, USB console, bring-up commands | done, builds (not run on HW yet) |
-| 2 | Sensor drivers, slot-scheduled sampling, raw ASCII stream | done, builds |
-| 3 | Host tools: lib, console, bring-up, recorder, **GUI** | done (GUI v1) |
-| 4 | Motors: angle unwrap, ramps, duty limits, stall detection | next |
-| 5 | Power management: auto sleep, wake causes, LED states | |
-| 6 | Flip wake (LSM6DSO 6D / FSM) | |
-| 7 | Calibration (shaft LUT, platform table) + GUI wizard | host side done (GUI tab, sim-tested); firmware NVS + on-device use next |
-| 8 | Closed loop (angle → pressure) + safety table above | |
-| 9 | WiFi STA + mDNS + TCP, same protocol | |
-| 10 | Polish: sleep current, OTA (optional) | |
+| 0–1 | Skeleton, safe states, USB console, bring-up commands | builds |
+| 2 | Drivers, fixed 200 Hz slot sampling, ASCII stream | builds |
+| 3 | Host tools + GUI | sim-tested |
+| 4 | Motor control layer (estimation, modes, ramps, stall) | host-tested (C) |
+| 5 | Power management, LED table | builds |
+| 6 | Flip wake | builds |
+| 7 | Calibration (host + upload + NVS + on-device use) | sim/host-tested |
+| 8 | Closed loop + safety guards | host-tested (C) |
+| 9 | WiFi STA + mDNS + TCP | builds; host transport loopback-tested |
+| 11 | Force calibration (scale) + force control + pulse sweep | host/sim-tested (C + Python) |
+| 10 | Polish: sleep current measurement, OTA (optional), threshold tuning on HW | after first boards |
 
-## 6. Protocol
+Nothing has run on real hardware yet. The first board will validate the rest:
+[Bringup.md](Bringup.md).
+
+## 10. Protocol
 
 Line-based ASCII on every transport, `\n` terminated.
 
@@ -181,5 +217,5 @@ Line-based ASCII on every transport, `\n` terminated.
 < ERR <code> <text>      reply end
 < #EVT <name> [data]     async event
 < #HDR / #SCALE          stream column names / scale factors (on stream start)
-< $D,<seq>,<t_us>,...    stream frame (see main/stream.h)
+< $D,<seq>,<t_us>,...    stream frame (columns in main/stream.h)
 ```

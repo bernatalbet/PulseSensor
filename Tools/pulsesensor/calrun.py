@@ -8,6 +8,7 @@ from __future__ import annotations
 import glob
 import json
 import os
+import re
 import threading
 import time
 from typing import Callable
@@ -79,16 +80,17 @@ class Runner:
             time.sleep(0.02)
 
     def start_fast_stream(self) -> int:
-        prev = int(self.cmd("sense").kv().get("rate_hz", 50))
-        self.cmd("sense rate 200")
+        """Stream on (fixed 200 Hz) and firmware guards off: the runs create slack on purpose."""
+        self.cmd("ctrl all idle")
+        self.cmd("ctrl guard off")
         self.cmd("stream on")
         self.sleep(0.3)
-        return prev
+        return 200
 
     def restore(self, prev_rate: int, branch: str):
         self.coll.active = False
         self.dev.command(f"motor {branch} brake", check=False)
-        self.dev.command(f"sense rate {prev_rate}", check=False)
+        self.dev.command("ctrl guard on", check=False)
         self.dev.command("stream off", check=False)   # caller restarts it if wanted
 
     def scales(self):
@@ -232,7 +234,9 @@ class Runner:
         B = np.array([[s[f"{b}p_x"], s[f"{b}p_y"], s[f"{b}p_z"]] for s in samples], float) * kb
         down = np.array([lb == "down" for lb in labels])
         res = calib.platform_calibration(theta[mask], B[mask], down[mask])
+        top_unw = res["theta0_deg"] * tension_sign          # theta = sign * unwrapped angle
         res.update({"branch": b, "tension_sign": tension_sign, "duty": duty,
+                    "top_angle_deg": float((top_unw + 180.0) % 360.0 - 180.0),
                     "shaft_angle_source": "calibrated" if shaft_cal else "on-chip (uncalibrated)"})
         return res
 
@@ -243,6 +247,245 @@ def shaft_angle_deg(samples, b, kb, shaft_cal, ang_lsb) -> np.ndarray:
         z = np.array([s[f"{b}s_z"] for s in samples], float) * kb
         return np.degrees(calib.apply_shaft(x, z, shaft_cal))
     return np.array([s[f"{b}s_a"] for s in samples], float) / ang_lsb
+
+
+# ------------------------------------------------------------------------------ upload
+def upload_lines(branch: str, shaft: dict | None = None, plat: dict | None = None,
+                 force: dict | None = None, force_src: int | None = None) -> list[str]:
+    """Commands that load calibration parts into the device; 'commit' validates and saves
+    them (parts not sent are kept, except that a new shaft invalidates the platform)."""
+    b = branch
+    lines = []
+    if shaft:
+        e = shaft["ellipse"]
+        lines.append(f"cal {b} shaft {e['xc']:.5f} {e['zc']:.5f} {e['a']:.5f} {e['b']:.5f} {e['rot']:.6f}")
+        lut = np.clip(np.round(np.asarray(shaft["lut_corr_deg"]) * 100), -32767, 32767).astype(int)
+        if len(lut) != 256:
+            raise ValueError("shaft LUT must have 256 points")
+        for i in range(0, 256, 32):
+            lines.append(f"cal {b} lut {i} " + " ".join(str(v) for v in lut[i:i + 32]))
+    if plat:
+        if plat.get("shaft_angle_source") != "calibrated":
+            raise ValueError("platform calibration was made without a shaft calibration; re-run it")
+        mm = np.asarray(plat["table_cord_mm"], float)
+        sig = np.asarray(plat["table_signal_mT"], float).copy()
+        for i in range(1, len(sig)):                              # strictly increasing, and still
+            sig[i] = max(sig[i], sig[i - 1] + 1e-4)               # after printing with 5 decimals
+        ax, ce = plat["axis"], plat["center_mT"]
+        lines.append(f"cal {b} plat {int(plat['tension_sign'])} {ax[0]:.6f} {ax[1]:.6f} {ax[2]:.6f} "
+                     f"{ce[0]:.5f} {ce[1]:.5f} {ce[2]:.5f} {plat['top_angle_deg']:.4f} "
+                     f"{plat['travel_mm']:.4f} {len(mm)}")
+        for i in range(0, len(mm), 10):
+            pairs = " ".join(f"{m:.4f} {s:.5f}" for m, s in zip(mm[i:i + 10], sig[i:i + 10]))
+            lines.append(f"cal {b} tab {i} {pairs}")
+    if force:
+        fp, fs = force.get("from_pressure"), force.get("from_stretch")
+        src = force.get("recommended_src", 0) if force_src is None else force_src
+        if (src == 0 and not fp) or (src == 1 and not fs):
+            raise ValueError("no force table for the selected source")
+        lines.append(f"cal {b} force {src} {len(fp['x']) if fp else 0} {len(fs['x']) if fs else 0}")
+        for tag, tab, xf in (("fp", fp, "{:.3f}"), ("fs", fs, "{:.5f}")):
+            if not tab:
+                continue
+            for i in range(0, len(tab["x"]), 8):
+                pairs = " ".join(f"{xf.format(x)} {n:.4f}" for x, n in zip(tab["x"][i:i + 8], tab["N"][i:i + 8]))
+                lines.append(f"cal {b} {tag} {i} {pairs}")
+    if not lines:
+        raise ValueError("nothing to upload")
+    lines.append(f"cal {b} commit")
+    return lines
+
+
+def upload(dev, branch: str, shaft: dict | None = None, plat: dict | None = None,
+           force: dict | None = None, force_src: int | None = None) -> str:
+    r = None
+    for ln in upload_lines(branch, shaft, plat, force, force_src):
+        r = dev.command(ln, timeout=3.0, check=False)
+        if not r.ok:
+            raise RuntimeError(f"{ln.split(' ')[2]}: {r.status}")
+    return r.status
+
+
+# ------------------------------------------------------------------------------ scale
+class SerialScale:
+    """Lab scale with a serial/USB output. Takes the first number of each line; unit from
+    the line (g, kg, N) or the default. read() waits for the value to settle."""
+
+    _NUM = re.compile(r"([-+]?\d+(?:\.\d+)?)\s*(kg|g|N)?", re.IGNORECASE)
+
+    def __init__(self, port: str, baud: int = 9600, unit: str = "g"):
+        import serial as _serial
+        self.ser = _serial.Serial(port, baud, timeout=0.1)
+        self.unit = unit
+        self.vals: list[tuple[float, float]] = []
+        self._stop = False
+        threading.Thread(target=self._run, daemon=True).start()
+
+    @staticmethod
+    def to_newton(v: float, unit: str) -> float:
+        u = unit.lower()
+        return v * 9.80665e-3 if u == "g" else v * 9.80665 if u == "kg" else v
+
+    def _run(self):
+        buf = b""
+        while not self._stop:
+            buf += self.ser.read(64)
+            while b"\n" in buf:
+                ln, buf = buf.split(b"\n", 1)
+                m = self._NUM.search(ln.decode(errors="ignore"))
+                if m:
+                    self.vals.append((time.monotonic(), self.to_newton(float(m.group(1)), m.group(2) or self.unit)))
+                    self.vals = self.vals[-200:]
+
+    def read(self, prompt: str = "") -> float | None:
+        time.sleep(1.0)
+        now = time.monotonic()
+        recent = [v for t, v in self.vals if now - t < 1.0]
+        return float(np.mean(recent)) if recent else None
+
+    def close(self):
+        self._stop = True
+        self.ser.close()
+
+
+def _ctrl_status(dev, b: str) -> dict:
+    r = dev.command("ctrl", timeout=3.0, check=False)
+    for ln in r.lines:
+        if ln.startswith(b + " "):
+            return dict(t.split("=", 1) for t in ln.split()[1:] if "=" in t)
+    return {}
+
+
+def _run_force(self, b: str, step_mm: float, settle_s: float, avg_s: float, f_max: float,
+               p_max: float, read_force) -> dict:
+    """Scale calibration: rubber on a scale under the head of branch b, device fixed.
+    read_force(prompt) -> scale force in N (None aborts)."""
+    kp = lambda: self.dev.scale.get("p_lsb_per_hpa", 2048.0)
+    self.coll.reset()
+    self.cmd("stream on")
+    self.coll.active = True
+    self.cmd(f"cal {b} force off")                 # the old force calibration must not act now
+    self.cmd(f"ctrl {b} pos 0")
+    self.sleep(2.0)
+    st = _ctrl_status(self.dev, b)
+    travel = float(st.get("travel", 6.0) or 6.0)
+
+    def window(seconds):
+        samples, _ = self.coll.snapshot()
+        w = samples[-max(1, int(200 * seconds)):]
+        p = np.mean([sum(x[f"p{b}{i}"] for i in (1, 2, 3)) / 3 / kp() for x in w])
+        sv = [(x[f"{b}_xs"] - x[f"{b}_xp"]) / 100.0 for x in w
+              if x.get(f"{b}_xs", -32768) != -32768 and x.get(f"{b}_xp", -32768) != -32768]
+        return p, (float(np.mean(sv)) if sv else float("nan"))
+
+    def check_fault():
+        f = _ctrl_status(self.dev, b).get("fault", "-")
+        if f not in ("-", ""):
+            raise RuntimeError(f"fault '{f}' during the run (breakaway with a compliant structure? "
+                               f"raise it: ctrl set brk <mm>)")
+
+    self.cmd("ctrl zero")
+    self.sleep(1.0)
+    p0, _ = window(0.5)
+    f0 = read_force("Head NOT touching the rubber. Tare the scale (or read it) and enter the value")
+    if f0 is None:
+        raise Aborted()
+    pts = []
+
+    def measure(pos, up, k):
+        self.cmd(f"ctrl {b} pos {pos:.3f}")
+        self.sleep(settle_s, b)
+        check_fault()
+        p, sv = window(avg_s)
+        f = read_force(f"{'Up' if up else 'Down'} step {k}: x = {pos:.2f} mm, pressure {p - p0:.1f} hPa. "
+                       f"Enter the scale reading")
+        if f is None:
+            raise Aborted()
+        pts.append((p - p0, sv, f - f0, up))
+        self.log(f"x={pos:.2f} mm  p={p - p0:7.2f} hPa  stretch={sv:.3f} mm  F={f - f0:.3f} N")
+        return p - p0, f - f0
+
+    try:
+        positions, pos, k = [], 0.0, 0
+        while pos + step_mm <= travel - 0.2:
+            pos += step_mm
+            k += 1
+            positions.append(pos)
+            p, f = measure(pos, True, k)
+            if f >= f_max or p >= p_max:
+                break
+        for pos in reversed([0.0] + positions[:-1]):
+            k += 1
+            measure(pos, False, k)
+    finally:
+        self.dev.command(f"ctrl {b} pos 0", check=False)
+        self.coll.active = False
+    arr = np.array([(a, s_, f, u) for a, s_, f, u in pts], dtype=object)
+    res = calib.force_calibration(arr[:, 0].astype(float), arr[:, 1].astype(float),
+                                  arr[:, 2].astype(float), arr[:, 3].astype(bool))
+    res.update({"branch": b, "step_mm": step_mm, "settle_s": settle_s, "travel_mm": travel})
+    return res
+
+
+def _run_sweep(self, branches: list[str], mode: str, levels: list[float], settle_s: float,
+               record_s: float, csv_path: str | None = None) -> dict:
+    """Hold each level (force N or pressure hPa) on the selected branches, record the
+    pulse, and compute the amplitude per sensor. Returns the curves amplitude vs level."""
+    kp = lambda: self.dev.scale.get("p_lsb_per_hpa", 2048.0)
+    self.coll.reset()
+    self.cmd("stream on")
+    self.coll.active = True
+    rows = []
+    try:
+        for li, lev in enumerate(levels):
+            for b in branches:
+                self.cmd(f"ctrl {b} {mode} {lev:g}")
+            self.coll.phase = None
+            self.log(f"level {lev:g} {'N' if mode == 'force' else 'hPa'}: settling {settle_s:.0f} s")
+            self.sleep(settle_s)
+            i0 = self.coll.mark()
+            self.coll.phase = f"L{li}"
+            self.sleep(record_s)
+            samples, _ = self.coll.snapshot()
+            seg = samples[i0:]
+            row = {"level": lev}
+            for b in branches:
+                fe = [x[f"{b}_f"] / 100.0 for x in seg if x.get(f"{b}_f", -32768) != -32768]
+                row[f"{b}_force_N"] = float(np.mean(fe)) if fe else None
+                for i in (1, 2, 3):
+                    m = calib.pulse_metrics(np.array([x[f"p{b}{i}"] for x in seg], float) / kp(), 200.0)
+                    row[f"{b}{i}"] = m
+            rows.append(row)
+            amps = "  ".join(f"{b}: " + "/".join(f"{row[f'{b}{i}']['amp_Pa']:.0f}" for i in (1, 2, 3))
+                             for b in branches)
+            self.log(f"level {lev:g}: amplitude Pa {amps}")
+    finally:
+        for b in branches:
+            self.dev.command(f"ctrl {b} pos 0", check=False)
+        self.coll.active = False
+        self.coll.phase = None
+    samples, labels = self.coll.snapshot()
+    if csv_path and samples:
+        import csv as _csv
+        with open(csv_path, "w", newline="") as f:
+            w = _csv.writer(f)
+            w.writerow(["# " + " ".join(f"{k}={v:g}" for k, v in self.dev.scale.items())
+                        + f" mode={mode} levels=" + ",".join(f"{x:g}" for x in levels)])
+            w.writerow(["segment"] + list(samples[0].keys()))
+            for x, lb in zip(samples, labels):
+                w.writerow([lb or ""] + list(x.values()))
+    best = {}
+    for b in branches:
+        amps = [max(r[f"{b}{i}"]["amp_Pa"] for i in (1, 2, 3)) for r in rows]
+        k = int(np.argmax(amps))
+        lane = max((1, 2, 3), key=lambda i: rows[k][f"{b}{i}"]["amp_Pa"])
+        best[b] = {"level": rows[k]["level"], "amp_Pa": amps[k], "sensor": f"{b}{lane}"}
+    return {"type": "sweep", "mode": mode, "branches": branches, "levels": levels,
+            "rows": rows, "best": best, "csv": csv_path}
+
+
+Runner.run_force = _run_force
+Runner.run_sweep = _run_sweep
 
 
 # ------------------------------------------------------------------------------ files

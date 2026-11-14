@@ -1,0 +1,100 @@
+# Measurement: Force, Pulse Sweep, Arterial Pressure
+
+## 1. What the device measures
+
+| Quantity | Unit | Source | Notes |
+|----------|------|--------|-------|
+| Hold-down force per branch | N | calibrated estimate (pressure DC or cord stretch) | set point of the force loop |
+| Contact pressure DC per sensor | hPa | LPS28DFW, relative to an unloaded baseline | 1 mmHg = 1.333 hPa |
+| Arterial pulse (AC) per sensor | Pa | same sensors, band-passed 0.5–12 Hz | as seen through the silicone |
+| Cord position / platform position | mm | shaft and platform TMAG + calibration | safety, stretch |
+
+All 9 pressure sensors are sampled at the same instant, at 200 Hz.
+
+## 2. Force calibration (bench)
+
+**Setup:** soft rubber (Shore 10A) on a precision scale under the head of one branch, device
+fixed so that the branch can only press the rubber. Shaft and platform calibrations must
+already be uploaded (the run uses position steps).
+
+**Procedure** (GUI → Calibration → Force):
+1. The old force calibration is disabled, the branch goes to the top, the pressure baseline
+   is captured, and you tare/read the scale.
+2. The branch steps down (default 0.2 mm). Each step waits for the rubber to settle (creep,
+   default 3 s), averages the device readings, and asks for the scale reading (typed in g
+   or N, or read from a serial scale). It stops at the force or pressure limit, then steps
+   back up (hysteresis).
+3. Two tables are fitted, each with up to 16 points:
+   - **from pressure:** mean DC of the 3 sensors (hPa) → N
+   - **from stretch:** `x_shaft − x_plat` (mm) → N, i.e. the cord + structure acting as a spring
+
+**Reading the result:**
+- *rms error* and *hysteresis* per estimator; the lower rms is recommended as the source.
+- *Structure compliance* (mm/N) and *max stretch*. The stretch estimator only works if the
+  stretch per newton is much larger than the position-estimate error (~0.1 mm). With a
+  stiff cord (e.g. 0.03 mm/N) it is unusable; with a compliant one (0.3 mm/N) it works.
+  The host simulation confirmed both cases.
+- *Suggested breakaway threshold:* the breakaway guard must sit above the normal stretch at
+  maximum force (`ctrl set brk <mm>`). Otherwise strong pressing looks like a breakaway.
+
+Upload with "Upload latest to device" (choose the force source). Then `ctrl <b> force <N>`
+holds a force.
+
+**Caveat (important):** the pressure → force relation depends on the contact (area,
+curvature, stiffness). It is exact for the rubber and approximate on a wrist. The stretch
+estimator does not depend on the contact. If the structure is compliant enough to use it,
+compare both estimates on a real wrist (both are logged): their agreement tells you how
+well the rubber calibration transfers. Calibrating with two rubber hardnesses brackets the
+error.
+
+## 3. Pulse sweep (the measurement)
+
+GUI → Pulse sweep: choose the branches, the hold-down mode (force N, or pressure hPa without
+a force calibration), the levels (e.g. `0.5:0.5:5`), and the settle and record times. For
+each level the device holds it, records the pulse, and computes for every sensor the
+amplitude (robust p-p of the band-passed signal, Pa), the DC, and the heart rate.
+
+Result: amplitude vs hold-down curves (3 sensors per branch), the level of maximum amplitude
+and its sensor per branch, and a CSV with every raw frame labelled by level, for the lab's
+own analysis.
+
+This maps directly to the CGC method: superficial / middle / deep pressing = low / medium /
+high hold-down. The shape of the amplitude-vs-force curve per position (where it peaks, how
+wide, how fast it falls) is the quantitative version of "where and how strongly the pulse
+is felt".
+
+## 4. Arterial pressure: how other devices do it
+
+The established technique is **applanation tonometry**: a pressure sensor flattens
+(applanates) the radial artery against the radius bone.
+- When the wall is partly flattened, the wall tension no longer carries pressure across the
+  contact. The contact pressure then follows the intra-arterial pressure, so the waveform
+  shape is reproduced well.
+- Sweeping the hold-down force shows a maximum of pulse amplitude at the "optimal
+  applanation". This is the same principle as oscillometric cuffs, where the amplitude peak
+  occurs near mean arterial pressure.
+- Commercial examples: pen-type tonometers used for pulse-wave analysis (e.g. SphygmoCor
+  with a Millar sensor), radial tonometry monitors (e.g. Omron HEM-9000AI), and
+  continuous-BP tonometers (e.g. Tensys T-Line, with servo-controlled hold-down like ours).
+
+**Absolute calibration.** The raw tonometric signal has an unknown gain, due to sensor
+area, the coupling layer (here the silicone), and positioning. So these devices calibrate
+the waveform against a brachial cuff measurement: typically diastolic and mean (or systolic
+and diastolic) from a validated oscillometric monitor, and the waveform is scaled to match.
+Some devices estimate the scale from their own hold-down sweep, but a cuff reference is the
+norm.
+
+**For PulseSensor:**
+1. **For CGC research, mmHg are not required.** Report the hold-down in N (scale-calibrated),
+   and the AC amplitude in Pa as seen by each sensor. These are repeatable between sessions
+   and devices, which is what comparisons need.
+2. **If the lab wants mmHg:** measure brachial BP with a validated upper-arm cuff at the
+   time of the recording. Take the branch/sensor at its optimal hold-down and scale its
+   waveform (minimum → DBP, mean → MAP is the common choice). The CSV has everything needed
+   to do this offline.
+3. **To validate the instrument itself** (linearity, frequency response through the silicone,
+   crosstalk between the 3 sensors), the best secondary device is an **arterial phantom**:
+   a silicone tube in a soft gel "wrist", driven by a pulsatile pump, with a reference
+   pressure sensor inside the tube. It gives a known pressure waveform at repeatable
+   conditions. A small comparison against a commercial tonometer is the clinical
+   counterpart.

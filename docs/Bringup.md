@@ -24,7 +24,7 @@ Firmware: phase 0–1 (`v0.1.0`). Every command below is typed in `idf.py monito
 |------|---------|--------|
 | 1 | `rail on` | Rail ≈ 3.1 V, no brownout reset (`status` → `reset` unchanged) |
 | 2 | Scope SCL + one SDA during `scan` | Clean edges at 100 kHz, low level < 0.4 V |
-| 3 | `scan` | `pbus 0x35 A1,A2,B1,B2,C1,C2` and `pbus 0x5C (or 0x5D) A1..C3` |
+| 3 | `scan` | `pbus 0x35 A1,A3,B1,B3,C1,C3` and `pbus 0x5C A1..C3` |
 | 4 | `id` | `errors=0`: all 9 LPS28DFW `who=B4`, 6 TMAG5273 `mfr=5449`, range `133/266mT` |
 | 5 | `i2c freq 400000`, then `id` again | still `errors=0` |
 | 6 | `rail off` | rail 0 V, SCL 0 V |
@@ -49,14 +49,42 @@ Raw access, e.g. LPS28DFW CTRL_REG1 on branch A:
 direction. `motor all coast`. Max 60000 ms per jog (long runs are for the cord-free shaft calibration). Check on the scope that the idle
 inputs are HIGH/HIGH (brake) and that the PWM input shows 20 kHz with its **low** time = duty.
 
-## 4. Deep sleep and wake
+## 4. Calibration and control (GUI)
 
 | Step | Action | Expect |
 |------|--------|--------|
-| 1 | With USB connected, `sleep` | Wakes immediately (USB_PRESENT is high), console comes back, `status` → `wake=usb reset=deepsleep` |
-| 2 | Battery-only sleep / sleep current | Phase 5 (automatic sleep after timeout) |
+| 1 | Calibration tab → branch A → **shaft** (cord removed) | ≥ 2 turns per direction, monotonic, residual < ~1° rms |
+| 2 | (your check) lift the protection platform by hand, motor stopped | Magnetic tab: shaft angle barely moves |
+| 3 | Cord on, arm released at the top → **platform** | travel ≈ 6.4 mm, monotonic ≈ 100 %, small hysteresis |
+| 4 | **Upload latest to device**, then **Show device cal** | `shaft=1 ... platform=1` |
+| 5 | Start stream, Control → A **Pos** 1.0 / 3.0 / 0.5 mm | Control tab: x_shaft follows; x_plat agrees within ~0.1 mm |
+| 6 | Press the head with a finger while holding a position | `x_plat − x_shaft` stays below `brk` (1.0 mm) until the protection really lifts. Use it to tune `ctrl set brk` / `slack` |
+| 7 | Push the head until the protection lifts | `FAULT breakaway`, motor stops; **Clear** to continue |
+| 8 | Hold the arm down, command a release | `FAULT slack`, mode RETENSION, then it holds |
+| 9 | Rubber (Shore 10A) on a scale under the head → Calibration → **Force** | tables from pressure and from stretch, compliance mm/N, suggested `brk` |
+| 10 | Upload (choose force source), Control → **Force** 1 / 2 / 3 N on the rubber | scale reads the set force |
+| 11 | On the wrist: **Zero pressure** (nothing touching), then **Pulse sweep** 0.5:0.5:5 N | amplitude curves per sensor, optimal force per branch, CSV in `Tools/sweeps/` |
 
-Wake-on-flip needs the phase-6 IMU configuration.
+## 5. Deep sleep, wake, LEDs
+
+| Step | Action | Expect |
+|------|--------|--------|
+| 1 | With USB connected, `sleep` | Wakes immediately (USB_PRESENT high), `status` → `wake=usb reset=deepsleep` |
+| 2 | Battery only, `power timeout 30`, disconnect the host | Green steady → deep sleep after 30 s, LEDs off |
+| 3 | Flip: face up → face down → face up within 1 s | Boots (LED on). A single flip or a slow one does not |
+| 4 | Sleep current (battery, DMM) | Only ESP32-S3 deep sleep + LSM6DSO low-power + DC-DC Iq (tens of µA expected) |
+| 5 | LEDs | USB charging: red breathing; charged: green breathing; host connected: blink; streaming: flash |
+
+If the flip doesn't work, check the IMU orientation: `imu` shows which axis reads +1 g
+face up. The face-up axis is set in `main/flip.c` (Z+ by default).
+
+## 6. WiFi
+
+| Step | Action | Expect |
+|------|--------|--------|
+| 1 | Over USB: `wifi set <ssid> <password>` | `connected=1 ip=... mdns=pulsesensor.local` |
+| 2 | GUI port box: `tcp://pulsesensor.local:3333` → Connect | Same GUI over WiFi; stream at 200 Hz, `q_drops` stays 0 |
+| 3 | Disconnect WiFi while a branch holds a position | Branch goes back to 0 mm (link lost) |
 
 ## Automated
 

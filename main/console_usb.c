@@ -11,6 +11,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "esp_timer.h"
 
 #define CON_LINE_MAX 256
 
@@ -29,6 +30,12 @@ static void usb_write(proto_io_t *io, const char *s, size_t n)
 }
 
 static proto_io_t s_io = {.write = usb_write, .echo = 1};
+static volatile int64_t s_last_cmd_us = -60000000;
+
+bool console_usb_active(void)
+{
+    return usb_serial_jtag_is_connected() && (esp_timer_get_time() - s_last_cmd_us) < 30000000;
+}
 
 static void console_task(void *arg)
 {
@@ -54,6 +61,7 @@ static void console_task(void *arg)
                 }
                 if (len > 0) {
                     line[len] = 0;
+                    s_last_cmd_us = esp_timer_get_time();
                     proto_exec(&s_io, line);
                     len = 0;
                 }

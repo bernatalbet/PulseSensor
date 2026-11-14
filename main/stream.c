@@ -31,12 +31,16 @@ static void send_header(proto_io_t *io)
             n += snprintf(b + n, sizeof(b) - n, ",%c%c_x,%c%c_y,%c%c_z,%c%c_a", c, t, c, t, c, t, c, t);
         }
     }
+    for (int br = 0; br < 3; br++) {
+        char c = (char)('A' + br);
+        n += snprintf(b + n, sizeof(b) - n, ",%c_xs,%c_xp,%c_f,%c_duty,%c_mode,%c_fault", c, c, c, c, c, c);
+    }
     n += snprintf(b + n, sizeof(b) - n, ",flags\n");
     io->write(io, b, (size_t)n);
 
-    proto_printf(io, "#SCALE rate_hz=%d div=%d mag_hz=%d p_lsb_per_hpa=%.0f p_delay_frames=%d "
+    proto_printf(io, "#SCALE rate_hz=%d div=%d p_lsb_per_hpa=%.0f x_mm_per_lsb=0.01 f_N_per_lsb=0.01 "
                      "acc_mg_per_lsb=%.3f gyr_mdps_per_lsb=%.1f mag_mT_full_scale=%.0f ang_lsb_per_deg=%d\n",
-                 sense_get_rate(), s_div, SENSE_SLOT_HZ, lps28_lsb_per_hpa(), sense_p_delay_frames(), IMU_ACC_MG_PER_LSB, IMU_GYR_MDPS_PER_LSB,
+                 SENSE_SLOT_HZ, s_div, lps28_lsb_per_hpa(), IMU_ACC_MG_PER_LSB, IMU_GYR_MDPS_PER_LSB,
                  TMAG_FULL_SCALE_MT, TMAG_ANGLE_LSB_DEG);
 }
 
@@ -44,7 +48,7 @@ static void stream_task(void *arg)
 {
     (void)arg;
     sense_sample_t s;
-    char b[640];
+    char b[900];
     uint32_t last_drops = 0;
     for (;;) {
         if (xQueueReceive(s_q, &s, portMAX_DELAY) != pdTRUE) {
@@ -68,10 +72,14 @@ static void stream_task(void *arg)
         }
         for (int br = 0; br < 3; br++) {
             for (int k = 0; k < 2; k++) {
-                int l = br * 3 + k;
+                int l = br * 3 + (k ? SENSE_PLAT_IDX : SENSE_SHAFT_IDX);
                 n += snprintf(b + n, sizeof(b) - n, ",%d,%d,%d,%u",
                               s.mag[l][0], s.mag[l][1], s.mag[l][2], s.ang[l]);
             }
+        }
+        for (int br = 0; br < 3; br++) {
+            n += snprintf(b + n, sizeof(b) - n, ",%d,%d,%d,%d,%u,%u", s.x_shaft[br], s.x_plat[br], s.force[br],
+                          s.duty[br], s.mode[br], s.fault[br]);
         }
         uint32_t flags = (uint32_t)s.p_nack | (uint32_t)s.p_stale << 9 | (uint32_t)s.m_nack << 18 |
                          (uint32_t)s.imu_err << 27 | (uint32_t)dropped << 28;
@@ -115,3 +123,5 @@ void stream_stop(void)
 }
 
 bool stream_active(void) { return s_sink != NULL; }
+
+proto_io_t *stream_sink(void) { return s_sink; }

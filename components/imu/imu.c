@@ -80,6 +80,8 @@ esp_err_t imu_write(uint8_t reg, uint8_t val)
 
 esp_err_t imu_config_stream(void)
 {
+    imu_write(0x5E, 0x00);                              /* MD1_CFG: no flip interrupt while awake */
+    imu_write(0x15, 0x00);                              /* CTRL6_C: high-performance accel */
     esp_err_t err = imu_write(REG_CTRL3_C, 0x44);       /* BDU | IF_INC */
     if (err == ESP_OK) {
         err = imu_write(REG_CTRL1_XL, 0x58);            /* 208 Hz, +-4 g */
@@ -111,4 +113,39 @@ esp_err_t imu_read_raw(int16_t raw[6])
         raw[i] = (int16_t)((uint16_t)b[6 + 2 * i + 1] << 8 | b[6 + 2 * i]);   /* accel */
     }
     return ESP_OK;
+}
+
+#define REG_CTRL6_C     0x15
+#define REG_CTRL8_XL    0x17
+#define REG_D6D_SRC     0x1D
+#define REG_TAP_CFG0    0x56
+#define REG_TAP_CFG2    0x58
+#define REG_TAP_THS_6D  0x59
+#define REG_MD1_CFG     0x5E
+
+esp_err_t imu_config_flip_wake(void)
+{
+    const uint8_t seq[][2] = {
+        {REG_CTRL2_G, 0x00},        /* gyro off */
+        {REG_CTRL1_XL, 0x20},       /* accel 26 Hz, +-2 g */
+        {REG_CTRL6_C, 0x10},        /* XL_HM_MODE = 1: low-power accel */
+        {REG_CTRL8_XL, 0x01},       /* LOW_PASS_ON_6D */
+        {REG_TAP_THS_6D, 0x40},     /* 6D threshold 60 deg */
+        {REG_TAP_CFG0, 0x01},       /* LIR: latched interrupts */
+        {REG_TAP_CFG2, 0x80},       /* INTERRUPTS_ENABLE */
+        {REG_MD1_CFG, 0x04},        /* INT1_6D */
+    };
+    for (size_t i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
+        esp_err_t err = imu_write(seq[i][0], seq[i][1]);
+        if (err != ESP_OK) {
+            return err;
+        }
+    }
+    uint8_t src;
+    return imu_read_d6d(&src);      /* clear a pending latch */
+}
+
+esp_err_t imu_read_d6d(uint8_t *src)
+{
+    return imu_read(REG_D6D_SRC, src, 1);
 }

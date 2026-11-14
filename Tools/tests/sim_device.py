@@ -1,12 +1,14 @@
-"""Simulated PulseSensor (one branch mechanically modelled) for testing calibration runs.
+"""Simulated PulseSensor for testing calibration and measurement procedures.
 
-Model per branch:
-  - output shaft angle th (rad) moves at speed k*duty while a jog is active
-  - cord wound = r * (th - th_slack0); platform travel x = clip(cord, 0, 6.4 mm):
-      cord < 0  -> slack (platform stays at the top, x = 0)
-      x = 6.4   -> bottom hard stop: tensioning stalls the shaft
-  - shaft TMAG: distorted, offset, rotated ellipse of th (XZ), Y small
-  - platform TMAG: smooth non-linear function of x
+Per branch:
+  - output shaft angle th (rad); jogs move it at k*duty; `ctrl <b> pos|force` moves it
+    toward a target (ideal position loop)
+  - cord wound = r * tension_sign * th; platform travel x = clip(cord, 0, 6.4 mm)
+    (cord < 0 -> slack, arm stays at the top; 6.4 = bottom stop)
+  - shaft TMAG: distorted, offset, rotated ellipse of th (XZ); platform TMAG: smooth f(x)
+  - rubber / wrist under the head: F = k * max(0, x - x_contact)  (N)
+  - pressure sensors: 20 hPa per N of contact force + arterial pulse whose amplitude
+    depends on the hold-down force (peak at an optimal force, as in tonometry)
 cord=False removes the cord (free shaft, platform stays at the top).
 """
 from __future__ import annotations
@@ -20,22 +22,32 @@ import numpy as np
 from pulsesensor.link import Reply, Sample
 
 LANES = [f"{b}{i}" for b in "ABC" for i in (1, 2, 3)]
+BR = "ABC"
 KB = 133.0 / 32768.0
+KC = 30.0                                   # cord/structure stiffness N/mm (stretch telemetry)
 
 
 class SimDevice:
-    def __init__(self, cord=True, tension_sign=-1, speed_rps_per_duty=0.8, seed=0):
+    def __init__(self, cord=True, tension_sign=-1, speed_rps_per_duty=0.8, seed=0,
+                 contact_mm=1.5, rubber_k=3.0, f_opt=(2.0, 2.5, 3.0)):
         self.cord = cord
-        self.tsign = tension_sign             # duty sign that winds the cord
+        self.tsign = tension_sign
         self.k = 2 * math.pi * speed_rps_per_duty
         self.rng = np.random.default_rng(seed)
-        self.th = 0.0                          # rad, cord just taut at th = 0 (top)
-        self.duty, self.until = 0.0, 0.0
-        self.rate = 50
+        self.th = [0.0, 0.0, 0.0]
+        self.duty = [0.0, 0.0, 0.0]
+        self.until = [0.0, 0.0, 0.0]
+        self.target = [None, None, None]     # cord mm when under ctrl
+        self.force_cal = [False, False, False]
+        self._pending_force = None
+        self.contact = contact_mm
+        self.rubber_k = rubber_k
+        self.f_opt = f_opt
         self.streaming = False
         self.on_sample = None
         self.header: list[str] = []
-        self.scale = {"mag_mT_full_scale": 133.0, "ang_lsb_per_deg": 16.0, "rate_hz": 200}
+        self.scale = {"mag_mT_full_scale": 133.0, "ang_lsb_per_deg": 16.0, "rate_hz": 200,
+                      "p_lsb_per_hpa": 2048.0}
         self.t = 0.0
         self.seq = 0
         self._lock = threading.Lock()
@@ -44,37 +56,68 @@ class SimDevice:
         self._thr.start()
 
     # ---- physics
-    def _x(self):
+    def _x(self, i):
         if not self.cord:
             return 0.0
-        return float(np.clip(self.tsign * self.th * 2.0, 0.0, 6.4))   # r = 2 mm
+        return float(np.clip(self.tsign * self.th[i] * 2.0, 0.0, 6.4))
+
+    def true_force(self, b: str) -> float:
+        return self.rubber_k * max(0.0, self._x(BR.index(b)) - self.contact)
 
     def _step(self, dt):
-        if time.monotonic() < self.until and self.duty:
-            dth = self.k * self.duty * dt
-            if self.cord and self.tsign * dth > 0 and self._x() >= 6.4:
-                dth = 0.0                                              # stalled at the bottom
-            self.th += dth
+        now = time.monotonic()
+        for i in range(3):
+            if self.target[i] is not None:                  # ideal position loop
+                th_t = self.target[i] / 2.0 * self.tsign
+                d = th_t - self.th[i]
+                lim = self.k * 0.6 * dt
+                self.th[i] += max(-lim, min(lim, d))
+            elif now < self.until[i] and self.duty[i]:
+                dth = self.k * self.duty[i] * dt
+                if self.cord and self.tsign * dth > 0 and self._x(i) >= 6.4:
+                    dth = 0.0                               # stalled at the bottom
+                self.th[i] += dth
+
+    def _pulse(self, i, F):
+        """Arterial pressure seen by sensor lane i (hPa): beat waveform x amplitude(F)."""
+        b = i // 3
+        lane_gain = (0.6, 1.0, 0.5)[i % 3]
+        amp_pa = 150.0 * lane_gain * math.exp(-((F - self.f_opt[b]) / 1.2) ** 2) if F > 0.05 else 0.0
+        ph = (self.t * 1.2) % 1.0                           # 72 bpm
+        wave = math.exp(-((ph - 0.15) / 0.06) ** 2) + 0.4 * math.exp(-((ph - 0.45) / 0.08) ** 2)
+        return amp_pa / 100.0 * wave
 
     def _sample(self):
-        th = self.th
-        ph = th + 0.2 * math.sin(2 * th) + 0.08 * math.cos(3 * th)
-        u, w = 12 * math.cos(ph), 5 * math.sin(ph)
-        sx = 30 + u * math.cos(0.6) - w * math.sin(0.6)
-        sz = -8 + u * math.sin(0.6) + w * math.cos(0.6)
-        x = self._x()
-        p = np.array([2 + 1.1 * x + 0.05 * x * x, -1 + 0.3 * x, 4 - 0.6 * x])
-        n = self.rng.normal(0, 0.03, 6)
         s = {"seq": self.seq, "t_us": int(self.t * 1e6)}
-        for ln in LANES:
-            s["p" + ln] = 1013 * 2048
+        Fs = [self.true_force(b) for b in BR] if self.cord else [0.0, 0.0, 0.0]
+        for li, ln in enumerate(LANES):
+            F = Fs[li // 3]
+            p = 1013.0 + 20.0 * F * (0.9, 1.0, 0.85)[li % 3] + self._pulse(li, F) + self.rng.normal(0, 0.02)
+            s["p" + ln] = int(p * 2048)
         s.update({"ax": 0, "ay": 0, "az": 8196, "gx": 0, "gy": 0, "gz": 0})
-        ang = int((math.degrees(math.atan2(sz + 8, sx - 30)) % 360) * 16)
-        for b in "ABC":
-            s.update({f"{b}s_x": int((sx + n[0]) / KB), f"{b}s_y": int((0.5 + n[1]) / KB),
-                      f"{b}s_z": int((sz + n[2]) / KB), f"{b}s_a": ang,
-                      f"{b}p_x": int((p[0] + n[3]) / KB), f"{b}p_y": int((p[1] + n[4]) / KB),
-                      f"{b}p_z": int((p[2] + n[5]) / KB), f"{b}p_a": 0})
+        n = self.rng.normal(0, 0.03, (3, 6))
+        for bi, b in enumerate(BR):
+            th = self.th[bi]
+            ph = th + 0.2 * math.sin(2 * th) + 0.08 * math.cos(3 * th)
+            u, w = 12 * math.cos(ph), 5 * math.sin(ph)
+            sx = 30 + u * math.cos(0.6) - w * math.sin(0.6)
+            sz = -8 + u * math.sin(0.6) + w * math.cos(0.6)
+            x = self._x(bi)
+            pv = np.array([2 + 1.1 * x + 0.05 * x * x, -1 + 0.3 * x, 4 - 0.6 * x])
+            ang = int((math.degrees(math.atan2(sz + 8, sx - 30)) % 360) * 16)
+            s.update({f"{b}s_x": int((sx + n[bi, 0]) / KB), f"{b}s_y": int((0.5 + n[bi, 1]) / KB),
+                      f"{b}s_z": int((sz + n[bi, 2]) / KB), f"{b}s_a": ang,
+                      f"{b}p_x": int((pv[0] + n[bi, 3]) / KB), f"{b}p_y": int((pv[1] + n[bi, 4]) / KB),
+                      f"{b}p_z": int((pv[2] + n[bi, 5]) / KB), f"{b}p_a": 0})
+        for bi, b in enumerate(BR):
+            cord = self.tsign * self.th[bi] * 2.0 if self.cord else 0.0
+            F = Fs[bi]
+            s[f"{b}_xs"] = int(cord * 100)
+            s[f"{b}_xp"] = int((cord - (0.3 + F) / KC) * 100)
+            s[f"{b}_f"] = int((F + self.rng.normal(0, 0.02)) * 100) if self.force_cal[bi] else -32768
+            s[f"{b}_duty"] = 0
+            s[f"{b}_mode"] = 1 if self.target[bi] is not None else 0
+            s[f"{b}_fault"] = 0
         s["flags"] = 0
         self.seq += 1
         return Sample(s)
@@ -92,10 +135,8 @@ class SimDevice:
                     acc -= 0.005
                     self.t += 0.005
                     self._step(0.005)
-                    if self.streaming and self.on_sample and (self.seq % (200 // self.rate) == 0 or True):
-                        s = self._sample()
-                        if self.seq % (200 // self.rate) == 0:
-                            self.on_sample(s)
+                    if self.streaming and self.on_sample:
+                        self.on_sample(self._sample())
                     else:
                         self.seq += 1
 
@@ -104,23 +145,50 @@ class SimDevice:
         a = line.split()
         with self._lock:
             if a[0] == "sense" and len(a) == 1:
-                return Reply(True, f"rate_hz={self.rate}")
-            if a[:2] == ["sense", "rate"]:
-                self.rate = int(a[2])
-                return Reply(True, f"rate_hz={self.rate}")
+                return Reply(True, "rate_hz=200")
             if a[:2] == ["stream", "on"]:
                 self.streaming = True
-                self.scale["rate_hz"] = self.rate
                 return Reply(True, "stream=1")
             if a[:2] == ["stream", "off"]:
                 self.streaming = False
                 return Reply(True, "stream=0")
+            if a[0] == "ctrl":
+                if len(a) == 1:
+                    lines = [f"{b} mode={'pos' if self.target[i] is not None else 'idle'} fault=- travel=6.40"
+                             for i, b in enumerate(BR)]
+                    return Reply(True, "guard=1", lines)
+                bs = list(BR) if a[1] == "all" else [a[1]] if a[1] in BR else []
+                for b in bs:
+                    i = BR.index(b)
+                    if len(a) >= 4 and a[2] == "pos":
+                        self.target[i] = float(a[3])
+                    elif len(a) >= 4 and a[2] == "force":
+                        if not self.force_cal[i]:
+                            return Reply(False, "ctrl no force calibration")
+                        self.target[i] = self.contact + float(a[3]) / self.rubber_k
+                    elif len(a) >= 3 and a[2] == "idle":
+                        self.target[i] = None
+                return Reply(True, "")
+            if a[0] == "cal":
+                i = BR.index(a[1])
+                if a[2:4] == ["force", "off"]:
+                    self.force_cal[i] = False
+                elif a[2] == "force":
+                    self._pending_force = i
+                elif a[2] == "commit" and self._pending_force == i:
+                    self.force_cal[i] = True
+                    self._pending_force = None
+                return Reply(True, "")
+            if a[0] == "ping":
+                return Reply(True, "pong")
             if a[0] == "motor":
+                i = BR.index(a[1]) if a[1] in BR else 0
+                self.target[i] = None
                 if a[2] in ("brake", "coast"):
-                    self.duty, self.until = 0.0, 0.0
+                    self.duty[i], self.until[i] = 0.0, 0.0
                 else:
-                    self.duty = int(a[2]) / 100
-                    self.until = time.monotonic() + int(a[3]) / 1000
+                    self.duty[i] = int(a[2]) / 100
+                    self.until[i] = time.monotonic() + int(a[3]) / 1000
                 return Reply(True, "")
         return Reply(False, "cmd unknown")
 

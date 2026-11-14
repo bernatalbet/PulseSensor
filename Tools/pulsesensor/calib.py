@@ -206,6 +206,31 @@ def platform_calibration(theta_deg: np.ndarray, B: np.ndarray, moving_down: np.n
     th0 = theta_deg.min()
     cord_mm = np.radians(theta_deg - th0) * SPOOL_RADIUS_MM
 
+    # Top (x = 0) = where the platform starts to move. Anything before is cord slack
+    # being taken up (shaft turns, platform does not) and would give a flat table start.
+    order = np.argsort(cord_mm)
+    edges = np.linspace(cord_mm.min(), cord_mm.max(), 61)
+    idx = np.clip(np.digitize(cord_mm[order], edges) - 1, 0, 59)
+    cnt = np.bincount(idx, minlength=60)
+    bmean = np.bincount(idx, weights=s[order], minlength=60) / np.maximum(cnt, 1)
+    centers = (edges[:-1] + edges[1:]) / 2
+    ok = cnt > 0
+    bm, bc = bmean[ok], centers[ok]
+    knee = 0.0
+    if len(bm) >= 4:
+        d = np.diff(bm) / np.diff(bc)                  # local slope (signal increases with cord)
+        med = np.median(d[d > 0]) if np.any(d > 0) else 0.0
+        flat = 0
+        while flat < len(d) // 2 and d[flat] < 0.2 * med:
+            flat += 1                                  # leading bins where the platform does not follow
+        if flat:
+            knee = float((bc[flat] + bc[flat - 1]) / 2)
+    if knee > 0:
+        keep = cord_mm >= knee
+        theta_deg, B, md, s = theta_deg[keep], B[keep], md[keep], s[keep]
+        cord_mm = cord_mm[keep] - knee
+        th0 += np.degrees(knee / SPOOL_RADIUS_MM)
+
     # monotonicity and hysteresis on a common grid
     grid = np.linspace(cord_mm.min(), cord_mm.max(), 50)
 
@@ -227,6 +252,7 @@ def platform_calibration(theta_deg: np.ndarray, B: np.ndarray, moving_down: np.n
         "axis": axis.tolist(),
         "center_mT": B.mean(axis=0).tolist(),
         "theta0_deg": float(th0),
+        "slack_trimmed_mm": knee,
         "travel_mm": float(cord_mm.max() - cord_mm.min()),
         "travel_deg": float(theta_deg.max() - th0),
         "table_cord_mm": grid.tolist(),
@@ -241,3 +267,101 @@ def platform_calibration(theta_deg: np.ndarray, B: np.ndarray, moving_down: np.n
 def to_json(res: dict) -> dict:
     """Drop the plotting arrays (keys starting with '_')."""
     return {k: v for k, v in res.items() if not k.startswith("_")}
+
+
+# ----------------------------------------------------------------------------- force
+FT_MAX = 16          # points per force table in the firmware
+
+
+def _monotonic_table(x: np.ndarray, f: np.ndarray, n_max: int = FT_MAX) -> tuple[np.ndarray, np.ndarray]:
+    """Table f(x) with strictly increasing x and non-decreasing f, at most n_max points
+    (averaged in equal-count groups along x)."""
+    o = np.argsort(x)
+    x, f = np.asarray(x, float)[o], np.asarray(f, float)[o]
+    groups = np.array_split(np.arange(len(x)), min(n_max, len(x)))
+    tx = np.array([x[g].mean() for g in groups if len(g)])
+    tf = np.array([f[g].mean() for g in groups if len(g)])
+    tf = np.maximum.accumulate(tf)
+    span = max(tx[-1] - tx[0], 1e-6)
+    for i in range(1, len(tx)):
+        tx[i] = max(tx[i], tx[i - 1] + span * 1e-3)
+    return tx, tf
+
+
+def force_calibration(p_hpa, stretch_mm, force_n, going_up) -> dict:
+    """Scale calibration. Per step: mean pressure DC (hPa, rel. to unloaded), mean stretch
+    x_shaft - x_plat (mm, NaN if positions unavailable), scale force (N), direction."""
+    p = np.asarray(p_hpa, float)
+    st = np.asarray(stretch_mm, float)
+    f = np.asarray(force_n, float)
+    up = np.asarray(going_up, bool)
+    res = {"type": "force", "points": int(len(f)), "f_max_N": float(f.max()) if len(f) else 0.0}
+
+    def evaluate(x, name):
+        ok = np.isfinite(x)
+        if ok.sum() < 3 or np.ptp(f[ok]) < 0.2:
+            res[name] = None
+            return
+        tx, tf = _monotonic_table(x[ok], f[ok])
+        pred = np.interp(x[ok], tx, tf)
+        rms = float(np.sqrt(np.mean((pred - f[ok]) ** 2)))
+        # hysteresis: same force reached going up vs down -> difference in x, expressed in N
+        hyst = None
+        if up[ok].sum() >= 2 and (~up[ok]).sum() >= 2:
+            fu, xu = f[ok][up[ok]], x[ok][up[ok]]
+            fd, xd = f[ok][~up[ok]], x[ok][~up[ok]]
+            grid = np.linspace(max(fu.min(), fd.min()), min(fu.max(), fd.max()), 10)
+            if grid[-1] > grid[0]:
+                xu_g = np.interp(grid, np.sort(fu), xu[np.argsort(fu)])
+                xd_g = np.interp(grid, np.sort(fd), xd[np.argsort(fd)])
+                sens = np.ptp(tf) / max(np.ptp(tx), 1e-9)             # N per unit x
+                hyst = float(np.max(np.abs(xu_g - xd_g)) * sens)
+        res[name] = {"x": tx.tolist(), "N": tf.tolist(), "rms_N": rms, "hysteresis_N": hyst,
+                     "sensitivity": float(np.ptp(tf) / max(np.ptp(tx), 1e-9))}
+
+    evaluate(p, "from_pressure")
+    evaluate(st, "from_stretch")
+    cands = {k: res[k]["rms_N"] for k in ("from_pressure", "from_stretch") if res.get(k)}
+    res["recommended_src"] = 1 if cands and min(cands, key=cands.get) == "from_stretch" else 0
+    fs = res.get("from_stretch")
+    if fs:
+        res["stretch_mm_per_N"] = 1.0 / fs["sensitivity"] if fs["sensitivity"] > 0 else None
+        res["max_stretch_mm"] = float(np.nanmax(st))
+        res["suggested_brk_mm"] = float(np.nanmax(st) * 1.5 + 0.3)     # breakaway above normal stretch
+    res["_p"], res["_s"], res["_f"], res["_up"] = p, st, f, up
+    return res
+
+
+# ----------------------------------------------------------------------------- pulse
+def bandpass(y: np.ndarray, fs: float, lo: float = 0.5, hi: float = 12.0) -> np.ndarray:
+    """Zero-phase FFT band-pass (adequate for analysis windows of a few seconds)."""
+    y = np.asarray(y, float)
+    n = len(y)
+    if n < 8:
+        return y - y.mean()
+    t = np.arange(n)
+    y = y - np.polyval(np.polyfit(t, y, 1), t)                  # remove trend (creep)
+    Y = np.fft.rfft(y)
+    fr = np.fft.rfftfreq(n, 1 / fs)
+    Y[(fr < lo) | (fr > hi)] = 0
+    return np.fft.irfft(Y, n)
+
+
+def heart_rate_bpm(y: np.ndarray, fs: float) -> float | None:
+    y = bandpass(y, fs, 0.6, 8.0)
+    if np.std(y) == 0:
+        return None
+    ac = np.correlate(y, y, "full")[len(y) - 1:]
+    lo, hi = int(fs * 60 / 180), int(fs * 60 / 40)              # 40..180 bpm
+    if hi >= len(ac):
+        return None
+    k = lo + int(np.argmax(ac[lo:hi]))
+    return 60.0 * fs / k
+
+
+def pulse_metrics(p_hpa: np.ndarray, fs: float) -> dict:
+    """Amplitude of the arterial component: robust p-p (95th - 5th percentile) of the
+    band-passed signal, in Pa; DC in hPa."""
+    ac = bandpass(p_hpa, fs)
+    return {"amp_Pa": float((np.percentile(ac, 95) - np.percentile(ac, 5)) * 100.0),
+            "dc_hPa": float(np.mean(p_hpa)), "hr_bpm": heart_rate_bpm(p_hpa, fs)}
