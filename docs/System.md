@@ -129,7 +129,7 @@ the other; the low time of the PWM is the drive time (slow decay into brake).
 
 ### 2.5 Accelerometer
 
-- LSM6DSO (6-axis IMU) on its own hardware I²C (IO8/IO9).
+- LSM6DSV (6-axis IMU) on its own hardware I²C (IO8/IO9).
 - INT → `ACCEL_WU` (IO1): wakes the ESP32 on the flip gesture, and supplies IMU data in the stream.
 
 ---
@@ -138,13 +138,13 @@ the other; the low time of the PWM is the drive time (slow decay into brake).
 
 | GPIO | Net            | Dir / mode                 | Notes |
 |------|----------------|----------------------------|-------|
-| 1    | ACCEL_WU       | In, RTC wake (EXT1, high)  | LSM6DSO INT |
+| 1    | ACCEL_WU       | In, RTC wake (EXT1, high)  | LSM6DSV INT |
 | 2    | USB_PRESENT    | In, RTC wake (EXT1, high)  | VBUS through a 10 k/10 k divider |
 | 4    | VCC_EN         | Out, **active low**        | Held HIGH in deep sleep. Gate RC 200 k / 1 µF: rail ramps over ~400 ms |
 | 5    | BATT_GATE      | Out, idle HIGH             | Negative pulse to measure |
 | 6    | BATT_ADC       | ADC1_CH5                   | V_BAT / 2 |
 | 7    | BAT_CHG_EN     | Hi-Z (analog)              | Drive LOW to inhibit charge (TS) |
-| 8/9  | IMU_SDA/IMU_SCL| HW I²C                     | LSM6DSO only |
+| 8/9  | IMU_SDA/IMU_SCL| HW I²C                     | LSM6DSV only |
 | 10   | LED_G          | LEDC PWM                   | |
 | 11   | LED_R          | LEDC PWM                   | |
 | 12/13| M3_PWM_L/R     | PWM 20 kHz                 | Branch C motor |
@@ -213,9 +213,11 @@ stateDiagram-v2
   flip face-down and back face-up within < 1 s.
 - If no host connects over WiFi within ~5 min (and USB is not present), go back to deep sleep.
 - While USB is present, stay awake (charging + console).
-- The sensor rail (VCC_EN low) is on only when it is needed (streaming, calibration, motor moves).
+- Sensor rail (VCC_EN low): **on whenever USB is present** (turned on at boot / plug-in; a manual
+  `rail off` holds until the next plug-in). On battery it is on only while needed (streaming,
+  calibration, motor moves), goes off at unplug if no host is using it, and is always off in deep sleep.
 
-### 4.2 LEDs (green IO10, red IO11)
+### 4.2 LEDs (green IO10, red IO11, active low)
 
 | Condition                                   | LED |
 |---------------------------------------------|-----|

@@ -27,7 +27,7 @@ components/
   motor/         TMI8118 over MCPWM, 20 kHz
   battery/       BATT_GATE pulse + ADC
   leds/          LEDC pattern engine
-  imu/           LSM6DSO (hardware I2C), flip-wake mode
+  imu/           LSM6DSV (hardware I2C), flip-wake mode
   lps28dfw/ tmag5273/   lane-parallel sensor drivers
 main/            app_main, sys (power/LEDs/sleep), sense (200 Hz sampling), ctrl (control +
                  safety + calibration), stream, proto (commands), console_usb, link_wifi, flip

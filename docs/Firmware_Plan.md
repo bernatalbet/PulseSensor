@@ -20,7 +20,7 @@ components/
   pbus/            9-lane parallel bit-banged I2C, 100 kHz, shared SCL
   lps28dfw/        pressure, lane-parallel, broadcast one-shot trigger
   tmag5273/        3D Hall, lane-parallel
-  imu/             LSM6DSO (stream mode, flip-wake mode)
+  imu/             LSM6DSV (stream mode, flip-wake mode)
   motor/           TMI8118 over MCPWM, 20 kHz
   battery/         BATT_GATE pulse + ADC
   leds/            LEDC pattern engine
@@ -59,7 +59,7 @@ activity is constant and reproducible:
 | 0 | **trigger** 6 × TMAG5273 (standby/trigger mode, one write) | ~0.3 ms |
 | 1 | read 9 × LPS28DFW (conversion started in the previous slot) | ~0.9 ms |
 | 2 | **trigger** all 9 (one broadcast write; fixed offset from the timer edge) | ~0.3 ms |
-| 3 | LSM6DSO (hardware I²C) | ~0.4 ms |
+| 3 | LSM6DSV (hardware I²C) | ~0.4 ms |
 | 4 | read 6 × TMAG5273 (X, Y, Z, angle; converted during 1–3) | ~1.1 ms |
 | 5 | control loop, publish frame | < 0.1 ms |
 |   | **total** | **~3.0 ms of 5 ms** |
@@ -170,7 +170,7 @@ calibration must be off during a new one, and that `brk` must exceed the normal 
   client) and no stream (`power timeout <s>`, 0 = never). Below 3.3 V for 10 s without USB:
   shutdown.
 - Wake: USB insertion (always boots) or the **flip gesture** face up → face down → face up
-  within 1 s. LSM6DSO 6D orientation interrupt, latched on INT1. Each intermediate wake
+  within 1 s. LSM6DSV 6D orientation interrupt, latched on INT1. Each intermediate wake
   only reads the orientation and sleeps again within a few ms. The face-down step arms a
   1.2 s timer that cancels a half-done gesture. Bootloader image validation is skipped on
   deep-sleep wakes for speed. The "face up" axis (Z+) is set in `main/flip.c`.

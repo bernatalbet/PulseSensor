@@ -1,7 +1,7 @@
 /*
  * Flip-to-wake gesture: face up -> face down -> face up within FLIP_WINDOW_US.
  *
- * In deep sleep the LSM6DSO raises INT1 (latched) on every 6D orientation change.
+ * In deep sleep the LSM6DSV raises INT1 (latched) on every 6D orientation change.
  * Each such wake costs only a few ms: read the orientation, update a tiny state
  * machine kept in RTC memory, and go back to sleep unless the gesture completed.
  * Face down arms a 1.2 s timer wake that cancels a half-done gesture.

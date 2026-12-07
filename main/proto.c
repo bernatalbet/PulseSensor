@@ -195,13 +195,13 @@ static void cmd_id(proto_io_t *io, int argc, char **argv)
     if (imu_addr()) {
         uint8_t who = 0;
         imu_read(IMU_REG_WHO_AM_I, &who, 1);
-        proto_printf(io, "imu lsm6dso@%02X who=%02X %s\n", imu_addr(), who,
+        proto_printf(io, "imu lsm6dsv@%02X who=%02X %s\n", imu_addr(), who,
                      who == IMU_WHO_AM_I_VAL ? "ok" : "BAD");
         if (who != IMU_WHO_AM_I_VAL) {
             errors++;
         }
     } else {
-        proto_printf(io, "imu lsm6dso missing\n");
+        proto_printf(io, "imu lsm6dsv missing\n");
         errors++;
     }
     OK("errors=%d\n", errors);
@@ -404,8 +404,24 @@ static void cmd_led(proto_io_t *io, int argc, char **argv)
 static void cmd_gpio(proto_io_t *io, int argc, char **argv)
 {
     long n;
+    if (argc >= 3 && !strcasecmp(argv[1], "cfg")) {
+        /* Pad configuration (pull-up/down, IE/OE, OD, hold), printed by IDF on
+         * stdout, i.e. on the USB console only. */
+        uint64_t mask = 0;
+        for (int i = 2; i < argc; i++) {
+            if (!parse_int(argv[i], &n) || !GPIO_IS_VALID_GPIO(n)) {
+                ERR("arg", "gpio cfg <n> [n..]");
+                return;
+            }
+            mask |= 1ULL << n;
+        }
+        gpio_dump_io_configuration(stdout, mask);
+        fflush(stdout);
+        OK("\n");
+        return;
+    }
     if (argc < 2 || !parse_int(argv[1], &n) || !GPIO_IS_VALID_GPIO(n)) {
-        ERR("arg", "gpio <n>");
+        ERR("arg", "gpio <n> | gpio cfg <n> [n..]");
         return;
     }
     OK("gpio%ld=%d\n", n, gpio_get_level((gpio_num_t)n));
@@ -835,7 +851,7 @@ static const cmd_t s_cmds[] = {
     {"bat",    cmd_bat,    "[cal <dmm_mv>|cal reset] measure battery / calibrate"},
     {"chg",    cmd_chg,    "[on|off] charger enable (TS pin)"},
     {"led",    cmd_led,    "auto | <g|r> <off|on|blink|flash|breath> [0..100]"},
-    {"gpio",   cmd_gpio,   "<n> read pin level"},
+    {"gpio",   cmd_gpio,   "<n> read pin level | cfg <n..> pad config (pulls)"},
     {"echo",   cmd_echo,   "[on|off] console echo"},
     {"power",  cmd_power,  "[timeout <s>] auto-sleep status / timeout"},
     {"wifi",   cmd_wifi,   "[set <ssid> <pass> | clear] WiFi station + TCP server (port 3333)"},

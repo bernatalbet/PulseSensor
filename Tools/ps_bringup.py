@@ -34,7 +34,7 @@ def main():
 
         st = dev.command("status").kv()
         check("USB_PRESENT reads high", st.get("usb") == "1", f"usb={st.get('usb')}")
-        check("sensor rail off at boot", st.get("rail") == "0")
+        check("sensor rail on with USB", st.get("rail") == "1")
 
         b = dev.command("bat").kv()
         mv = int(b.get("vbat_mv", 0))

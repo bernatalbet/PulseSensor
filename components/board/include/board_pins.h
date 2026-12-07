@@ -5,7 +5,7 @@
 #pragma once
 
 /* ---- Wake sources (RTC GPIOs, EXT1 any-high) ---- */
-#define PIN_ACCEL_WU        1   /* LSM6DSO INT, active high */
+#define PIN_ACCEL_WU        1   /* LSM6DSV INT, active high */
 #define PIN_USB_PRESENT     2   /* VBUS / 2, high = USB connected */
 
 /* ---- Power ---- */
@@ -28,7 +28,7 @@
 /* ---- LEDs (LEDC) ---- */
 #define PIN_LED_G           10
 #define PIN_LED_R           11
-#define LED_ACTIVE_HIGH     1
+#define LED_ACTIVE_HIGH     0   /* rev 1: LEDs sink into the GPIO (active low) */
 
 /* ---- Motors (MCPWM), TMI8118: LL=coast, HH=brake ---- */
 #define PIN_M1_L            16  /* Branch A */

@@ -13,8 +13,8 @@ Firmware: phase 0–1 (`v0.1.0`). Every command below is typed in `idf.py monito
 | Step | Command / action | Expect |
 |------|------------------|--------|
 | 1 | Plug USB, `idf.py flash monitor` | `#EVT ready`, log `reset=... wake=... usb=1` |
-| 2 | `status` | `usb=1 rail=0 imu=0x6A or 0x6B` |
-| 3 | Measure with a DMM | VCC_EN (IO4) ≈ 3.1 V, switched rail ≈ 0 V, SCL (IO33) = 0 V, M*_PWM = 0 V |
+| 2 | `status` | `usb=1 rail=1 imu=0x6A or 0x6B` (USB present → rail turns on by itself) |
+| 3 | `rail off`, then measure with a DMM | VCC_EN (IO4) ≈ 3.1 V, switched rail ≈ 0 V, SCL (IO33) = 0 V, M*_PWM = 0 V |
 | 4 | `bat` | `vbat_mv` within ±50 mV of your DMM. Scope IO5: one ~1.5 ms low pulse per second |
 | 5 | LEDs | USB present → red breathing (< 4.1 V) or green breathing |
 
@@ -72,7 +72,7 @@ inputs are HIGH/HIGH (brake) and that the PWM input shows 20 kHz with its **low*
 | 1 | With USB connected, `sleep` | Wakes immediately (USB_PRESENT high), `status` → `wake=usb reset=deepsleep` |
 | 2 | Battery only, `power timeout 30`, disconnect the host | Green steady → deep sleep after 30 s, LEDs off |
 | 3 | Flip: face up → face down → face up within 1 s | Boots (LED on). A single flip or a slow one does not |
-| 4 | Sleep current (battery, DMM) | Only ESP32-S3 deep sleep + LSM6DSO low-power + DC-DC Iq (tens of µA expected) |
+| 4 | Sleep current (battery, DMM) | Only ESP32-S3 deep sleep + LSM6DSV low-power + DC-DC Iq (tens of µA expected) |
 | 5 | LEDs | USB charging: red breathing; charged: green breathing; host connected: blink; streaming: flash |
 
 If the flip doesn't work, check the IMU orientation: `imu` shows which axis reads +1 g

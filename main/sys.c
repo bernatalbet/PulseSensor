@@ -19,6 +19,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 
 static const char *TAG = "sys";
 
@@ -40,9 +41,35 @@ static volatile uint32_t s_timeout_s = 300;     /* no host, no USB -> deep sleep
 static volatile int64_t s_active_us;            /* last time something kept us awake */
 static volatile bool s_sleep_req;
 
+/* The rail is switched from console/WiFi commands and from the supervisor
+ * (USB plug/unplug), so the on/off sequences must not interleave. */
+static SemaphoreHandle_t s_rail_lock;
+static portMUX_TYPE s_rail_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static void rail_lock(void)
+{
+    if (!s_rail_lock) {
+        SemaphoreHandle_t m = xSemaphoreCreateMutex();
+        taskENTER_CRITICAL(&s_rail_mux);
+        if (!s_rail_lock) {
+            s_rail_lock = m;
+            m = NULL;
+        }
+        taskEXIT_CRITICAL(&s_rail_mux);
+        if (m) {
+            vSemaphoreDelete(m);
+        }
+    }
+    xSemaphoreTake(s_rail_lock, portMAX_DELAY);
+}
+
+static void rail_unlock(void) { xSemaphoreGive(s_rail_lock); }
+
 void sys_rail_on(void)
 {
+    rail_lock();
     if (board_rail_is_on()) {
+        rail_unlock();
         return;
     }
     pbus_park();                    /* SCL low while the rail ramps */
@@ -56,16 +83,19 @@ void sys_rail_on(void)
     if (sense_configure(rep, sizeof(rep)) != ESP_OK) {
         ESP_LOGW(TAG, "sensor config incomplete: %s", rep);
     }
+    rail_unlock();
 }
 
 void sys_rail_off(void)
 {
+    rail_lock();
     stream_stop();
     ctrl_all_idle();
     sense_stop();                   /* no bus traffic once the rail drops */
     motor_enable(false);            /* inputs low, commands locked */
     pbus_park();                    /* SCL low */
     board_rail_set(false);
+    rail_unlock();
 }
 
 int sys_vbat_mv(void) { return s_vbat_mv; }
@@ -165,6 +195,7 @@ static void sys_task(void *arg)
     (void)arg;
     TickType_t last = xTaskGetTickCount();
     int low_count = 0;
+    bool usb_prev = false;          /* USB present at boot counts as a plug-in */
     s_active_us = esp_timer_get_time();
     for (;;) {
         int mv = 0;
@@ -177,6 +208,17 @@ static void sys_task(void *arg)
 
         bool usb = board_usb_present();
         cal_track(mv, usb);
+        /* Rail policy: with USB there is no battery to save, so the sensors stay
+         * powered (a manual "rail off" holds until the next plug-in). On battery
+         * the rail is on only while something uses it, and always off in sleep. */
+        if (usb && !usb_prev) {
+            ESP_LOGI(TAG, "USB present: sensor rail on");
+            sys_rail_on();
+        } else if (!usb && usb_prev && !sys_host_connected() && !stream_active()) {
+            ESP_LOGI(TAG, "USB removed: sensor rail off");
+            sys_rail_off();
+        }
+        usb_prev = usb;
         if (usb || sys_host_connected() || stream_active()) {
             s_active_us = esp_timer_get_time();
         }
