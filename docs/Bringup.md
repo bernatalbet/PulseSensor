@@ -70,13 +70,14 @@ inputs are HIGH/HIGH (brake) and that the PWM input shows 20 kHz with its **low*
 | Step | Action | Expect |
 |------|--------|--------|
 | 1 | With USB connected, `sleep` | Wakes immediately (USB_PRESENT high), `status` → `wake=usb reset=deepsleep` |
-| 2 | Battery only, `power timeout 30`, disconnect the host | Green steady → deep sleep after 30 s, LEDs off |
+| 2 | Battery only, disconnect the host (default timeout 30 s) | Green steady → deep sleep after 30 s, LEDs off |
 | 3 | Flip: face up → face down → face up within 1 s | Boots (LED on). A single flip or a slow one does not |
-| 4 | Sleep current (battery, DMM) | Only ESP32-S3 deep sleep + LSM6DSV low-power + DC-DC Iq (tens of µA expected) |
+| 3b | Battery connected without USB (power-on reset) | Stays in deep sleep (LEDs off) until a flip or USB |
+| 4 | Sleep current (battery, DMM or PPK2) | Only ESP32-S3 deep sleep + LSM6DSV low-power + DC-DC Iq (tens of µA expected) |
 | 5 | LEDs | USB charging: red breathing; charged: green breathing; host connected: blink; streaming: flash |
 
-If the flip doesn't work, check the IMU orientation: `imu` shows which axis reads +1 g
-face up. The face-up axis is set in `main/flip.c` (Z+ by default).
+If the flip doesn't work, check the IMU orientation: `imu` shows which axis reads ±1 g
+face up. The face-up axis is set in `main/flip.c` (rev 1: Z−, i.e. `az` ≈ −1 g face up).
 
 ## 6. WiFi
 

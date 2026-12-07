@@ -189,14 +189,15 @@ after changing the CPU frequency.
 ```mermaid
 stateDiagram-v2
     direction LR
-    [*] --> AWAKE : power-up
+    [*] --> DEEP_SLEEP : battery connected<br/>(power-on / brownout, no USB)
+    [*] --> AWAKE : power-up with USB
     DEEP_SLEEP --> AWAKE : USB inserted<br/>or flip gesture
     AWAKE --> CONNECTED : host connects<br/>(USB console or TCP)
     CONNECTED --> STREAMING : stream on<br/>(sensor rail ON)
     STREAMING --> CONNECTED : stream off
     STREAMING --> AWAKE : host disconnects
     CONNECTED --> AWAKE : host disconnects
-    AWAKE --> DEEP_SLEEP : 5 min without host<br/>and no USB
+    AWAKE --> DEEP_SLEEP : 30 s without host<br/>and no USB
 
     note right of DEEP_SLEEP
         From any state: sleep command,
@@ -210,8 +211,13 @@ stateDiagram-v2
 ```
 
 - **Wake sources:** `USB_PRESENT` rising, or the accelerometer **flip gesture**: from face-up,
-  flip face-down and back face-up within < 1 s.
-- If no host connects over WiFi within ~5 min (and USB is not present), go back to deep sleep.
+  flip face-down and back face-up within < 1 s. "Face up" = IMU Z axis pointing **down**
+  (rev 1 mounting, `FACE_UP` in `main/flip.c`).
+- Power-on or brownout reset **without USB** (i.e. the battery was just connected) goes
+  straight to deep sleep in flip-wake mode; with USB it boots. Other resets (panic,
+  watchdog, `reboot`) always boot.
+- If no host connects over WiFi within 30 s (and USB is not present), go back to deep sleep
+  (`power timeout <s>` changes it until the next reset). A flip wakes it again.
 - While USB is present, stay awake (charging + console).
 - Sensor rail (VCC_EN low): **on whenever USB is present** (turned on at boot / plug-in; a manual
   `rail off` holds until the next plug-in). On battery it is on only while needed (streaming,

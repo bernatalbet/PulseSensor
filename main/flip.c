@@ -14,18 +14,20 @@
 #include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_sleep.h"
+#include "esp_system.h"
 
 #include "board_pins.h"
 
 static const char *TAG = "flip";
 
 #define FLIP_WINDOW_US  1000000LL
-/* Orientation bits of the device's "looking up" position (Z up). Change here if
- * the IMU is mounted differently. */
-#define FACE_UP         IMU_D6D_ZH
-#define FACE_DOWN       IMU_D6D_ZL
+/* Orientation bits of the device's "looking up" position. On rev 1 the IMU's
+ * Z axis points down when the device faces up. */
+#define FACE_UP         IMU_D6D_ZL
+#define FACE_DOWN       IMU_D6D_ZH
 
 static RTC_DATA_ATTR int64_t s_t_down;     /* RTC time of the face-down event, 0 = none */
+static bool s_cold;                         /* IMU just powered up: not in flip-wake mode yet */
 
 static int64_t now_us(void)
 {
@@ -39,9 +41,23 @@ flip_result_t flip_on_boot(void)
     uint32_t causes = esp_sleep_get_wakeup_causes();
     bool ext1 = causes & (1UL << ESP_SLEEP_WAKEUP_EXT1);
     bool timer = causes & (1UL << ESP_SLEEP_WAKEUP_TIMER);
-    if (board_usb_present() || (!ext1 && !timer)) {
+    if (board_usb_present()) {
         s_t_down = 0;
-        return FLIP_BOOT;                   /* USB, power-on, reset: always boot */
+        return FLIP_BOOT;
+    }
+    if (!ext1 && !timer) {
+        s_t_down = 0;
+        /* Power-on without USB = battery just connected (the device is otherwise
+         * always powered): go straight to flip-wake sleep. A brownout is treated
+         * the same way. Panics, watchdogs and esp_restart() still boot. */
+        esp_reset_reason_t rr = esp_reset_reason();
+        if (rr == ESP_RST_POWERON || rr == ESP_RST_BROWNOUT) {
+            ESP_LOGI(TAG, "%s on battery -> flip-wake sleep",
+                     rr == ESP_RST_POWERON ? "power-on" : "brownout");
+            s_cold = true;
+            return FLIP_SLEEP;
+        }
+        return FLIP_BOOT;
     }
     if (ext1 && (esp_sleep_get_ext1_wakeup_status() & (1ULL << PIN_USB_PRESENT))) {
         s_t_down = 0;
@@ -72,6 +88,9 @@ flip_result_t flip_on_boot(void)
 
 void flip_sleep(flip_result_t r)
 {
+    if (s_cold && flip_prepare_sleep() != ESP_OK) {
+        ESP_LOGW(TAG, "IMU flip wake not configured: only USB can wake the device");
+    }
     board_enter_deep_sleep(r == FLIP_SLEEP_ARMED ? (uint64_t)(FLIP_WINDOW_US * 12 / 10) : 0);
 }
 

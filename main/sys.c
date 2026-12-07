@@ -37,7 +37,7 @@ static const char *TAG = "sys";
 
 static volatile int s_vbat_mv;
 static volatile bool s_led_auto = true;
-static volatile uint32_t s_timeout_s = 300;     /* no host, no USB -> deep sleep */
+static volatile uint32_t s_timeout_s = 30;      /* no host, no USB -> deep sleep (a flip wakes it again) */
 static volatile int64_t s_active_us;            /* last time something kept us awake */
 static volatile bool s_sleep_req;
 
