@@ -41,6 +41,8 @@ typedef enum {
     PROBE_ANGLE,        /* angle budget used */
     PROBE_TIMEOUT,
     PROBE_ABORT,        /* sensor error / sampling stopped / taken over */
+    PROBE_RISE,         /* until=still|move: the arm field grew, i.e. the arm went UP while the
+                         * probe should be winding (wrong tension sign): brake before slack */
 } probe_end_t;
 
 typedef enum { PROBE_UNTIL_NONE = 0, PROBE_UNTIL_STILL, PROBE_UNTIL_MOVE } probe_until_t;
@@ -83,7 +85,9 @@ esp_err_t ctrl_force(int b, float newton);
  * arm field changed less than half of what it changes for that shaft angle while it follows
  * the cord (rate learned since the last until=move probe; windows where that expected change
  * is < 2 x b_thr_mT are too slow to tell and are skipped; before the rate is known: < b_thr_mT);
- * until=move: the arm field changed > b_thr_mT; max_deg of shaft angle is used; or max_ms. */
+ * until=move: the arm field changed > b_thr_mT; max_deg of shaft angle is used; or max_ms.
+ * until=still|move (winding): |B| of the arm field rose > max(1 mT, 4 x b_thr_mT) above its
+ * value at the start = the arm went up (the field is strongest at the top) -> PROBE_RISE. */
 esp_err_t ctrl_probe(int b, float duty, uint32_t max_ms, float max_deg, float b_thr_mT, probe_until_t until);
 const char *ctrl_probe_end_name(probe_end_t e);
 void      ctrl_clear(int b);                /* clear faults */
@@ -112,7 +116,9 @@ int       ctrl_params_format(char *buf, size_t n);
 /* Calibration upload (staged, then committed + saved to NVS) */
 esp_err_t ctrl_cal_shaft(int b, float xc, float zc, float a, float bb, float rot);
 esp_err_t ctrl_cal_lut(int b, int start, const int16_t *v, int n);          /* 0.01 deg */
-esp_err_t ctrl_cal_plat(int b, int sign, const float axis[3], const float center[3],
+/* sign: duty sign that winds the cord; asign: direction the calibrated shaft angle moves
+ * while winding (the motor polarity and the shaft magnet orientation are independent). */
+esp_err_t ctrl_cal_plat(int b, int sign, int asign, const float axis[3], const float center[3],
                         float top_deg, float travel_mm, int n);
 esp_err_t ctrl_cal_tab(int b, int start, const float *mm, const float *sig, int n);
 esp_err_t ctrl_cal_force(int b, int src, int np, int ns);                   /* src 0 = pressure, 1 = stretch */

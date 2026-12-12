@@ -698,9 +698,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cp_duty = QtWidgets.QSpinBox(minimum=20, maximum=60, value=40, suffix=" %")
         self.cp_duty.setToolTip("Base duty; on a friction stall the run retries with +10 % (up to +20 %)")
         self.cp_sign = QtWidgets.QComboBox()
-        self.cp_sign.addItems(["-", "+"])
-        self.cp_sign.setToolTip("Motor duty sign that WINDS the cord (moves the arm down). "
-                                "Start with the arm at the top and the cord just taut.")
+        self.cp_sign.addItems(["-", "+"])          # rev 1: - winds the cord on all three branches
+        self.cp_sign.setToolTip("Motor duty sign that WINDS the cord (tension up, arm DOWN, sensor head out). "
+                                "Start with the arm at the top (least tension, magnets holding it up) and the "
+                                "cord just taut. If the arm goes up instead, the run stops by itself ('rise').")
         f2.addRow("Duty (limits stall force)", self.cp_duty)
         f2.addRow("Tension direction", self.cp_sign)
         self.cp_shaft_lbl = QtWidgets.QLabel("shaft calibration: none")

@@ -839,7 +839,8 @@ static void cmd_ctrl(proto_io_t *io, int argc, char **argv)
 /* cal <b> show | clear | commit
  * cal <b> shaft <xc> <zc> <a> <b> <rot>
  * cal <b> lut <start> <v0> .. <vN>                (0.01 deg)
- * cal <b> plat <sign> <ax> <ay> <az> <cx> <cy> <cz> <top_deg> <travel_mm> <n>
+ * cal <b> plat <sign> <ax> <ay> <az> <cx> <cy> <cz> <top_deg> <travel_mm> <n> [asign]
+ *   (asign: direction of the calibrated shaft angle while winding; default = sign)
  * cal <b> tab <start> <mm0> <sig0> <mm1> <sig1> ..
  * cal <b> force <src 0=pressure|1=stretch> <n_p> <n_s>   |   cal <b> force off
  * cal <b> fp <start> <hPa0> <N0> ..   /   cal <b> fs <start> <mm0> <N0> ..  */
@@ -883,8 +884,10 @@ static void cmd_cal(proto_io_t *io, int argc, char **argv)
             ax[i] = strtof(argv[4 + i], NULL);
             ce[i] = strtof(argv[7 + i], NULL);
         }
-        e = ctrl_cal_plat(br, (int)strtol(argv[3], NULL, 10), ax, ce, strtof(argv[10], NULL),
-                          strtof(argv[11], NULL), (int)strtol(argv[12], NULL, 10));
+        int sign = (int)strtol(argv[3], NULL, 10);
+        int asign = argc >= 14 ? (int)strtol(argv[13], NULL, 10) : sign;
+        e = ctrl_cal_plat(br, sign, asign, ax, ce, strtof(argv[10], NULL), strtof(argv[11], NULL),
+                          (int)strtol(argv[12], NULL, 10));
     } else if (!strcasecmp(op, "tab") && argc >= 6 && (argc - 4) % 2 == 0) {
         float mm[MAX_ARGS / 2], sig[MAX_ARGS / 2];
         int n = 0;

@@ -3,9 +3,11 @@
 Per branch:
   - output shaft angle th (rad); jogs move it at k*duty; `ctrl <b> pos|force` moves it
     toward a target (ideal position loop)
-  - cord wound = r * tension_sign * th; platform travel x = clip(cord, 0, 6.4 mm)
+  - a positive duty turns th by motor_dir (rev 1: -1, the shaft angle runs backwards);
+    cord wound = r * tension_sign * motor_dir * th; platform travel x = clip(cord, 0, 6.4 mm)
     (cord < 0 -> slack, arm stays at the top; 6.4 = bottom stop)
-  - shaft TMAG: distorted, offset, rotated ellipse of th (XZ); platform TMAG: smooth f(x)
+  - shaft TMAG: distorted, offset, rotated ellipse of th (XZ); platform TMAG: smooth f(x),
+    strongest at the top (~40 mT) and falling toward the bottom (~7 mT), as on rev 1
   - rubber / wrist under the head: F = k * max(0, x - x_contact)  (N)
   - pressure sensors: 20 hPa per N of contact force + arterial pulse whose amplitude
     depends on the hold-down force (peak at an optimal force, as in tonometry)
@@ -31,7 +33,7 @@ KC = 30.0                                   # cord/structure stiffness N/mm (str
 
 
 class SimDevice:
-    def __init__(self, cord=True, tension_sign=-1, speed_rps_per_duty=0.8, seed=0,
+    def __init__(self, cord=True, tension_sign=-1, speed_rps_per_duty=0.8, seed=0, motor_dir=1,
                  contact_mm=1.5, rubber_k=3.0, f_opt=(2.0, 2.5, 3.0), sticky_arm=False, friction=False):
         self.cord = cord
         self.sticky = sticky_arm
@@ -41,6 +43,8 @@ class SimDevice:
         self.pr_last = [("none", 0.0)] * 3
         self.pr_k = [0.0, 0.0, 0.0]
         self.tsign = tension_sign
+        self.mdir = motor_dir
+        self.wdir = tension_sign * motor_dir     # direction of th that winds the cord
         self.k = 2 * math.pi * speed_rps_per_duty
         self.rng = np.random.default_rng(seed)
         self.th = [0.0, 0.0, 0.0]
@@ -69,19 +73,19 @@ class SimDevice:
         return self.xa[i] if self.cord else 0.0
 
     def _cord(self, i):
-        return self.tsign * self.th[i] * 2.0
+        return self.wdir * self.th[i] * 2.0
 
     def _drive(self, i, duty, dt):
         if self.friction and abs(duty) < 0.35 + 0.15 * max(0.0, math.sin(3 * self.th[i])):
             return                                          # stuck at this angle
-        dth = self.k * duty * dt
-        if self.cord and self.tsign * dth > 0 and self.xa[i] >= 6.4 and self._cord(i) >= 6.6:
+        dth = self.mdir * self.k * duty * dt
+        if self.cord and self.wdir * dth > 0 and self.xa[i] >= 6.4 and self._cord(i) >= 6.6:
             dth = 0.0                                       # stalled: cord fully stretched at the bottom
         self.th[i] += dth
 
     @staticmethod
     def _pv(x):
-        return np.array([2 + 1.1 * x + 0.05 * x * x, -1 + 0.3 * x, 4 - 0.6 * x])
+        return np.array([14 - 1.6 * x, -1 + 0.2 * x, -38 + 5.0 * x])
 
     def _probe_slot(self, i):
         p = self.pr[i]
@@ -90,7 +94,10 @@ class SimDevice:
             th0, xa0 = p["hist"][-16]
             da = abs(math.degrees(self.th[i] - th0))
             db = float(np.linalg.norm(self._pv(self.xa[i]) - self._pv(xa0))) + abs(self.rng.normal(0, 0.03))
-            if p["until"] == "move" and db > p["thr"]:
+            bmag = float(np.linalg.norm(self._pv(self.xa[i])))
+            if p["until"] != "none" and bmag - p["bmag0"] > max(1.0, 4 * p["thr"]):
+                end = "rise"                                # 'winding' but the arm went up
+            elif p["until"] == "move" and db > p["thr"]:
                 end = "moved"
             elif da < 1.0:
                 end = "stall"
@@ -119,7 +126,7 @@ class SimDevice:
         now = time.monotonic()
         for i in range(3):
             if self.target[i] is not None:                  # ideal position loop
-                th_t = self.target[i] / 2.0 * self.tsign
+                th_t = self.target[i] / 2.0 * self.wdir
                 d = th_t - self.th[i]
                 lim = self.k * 0.6 * dt
                 self.th[i] += max(-lim, min(lim, d))
@@ -158,14 +165,14 @@ class SimDevice:
             sx = 30 + u * math.cos(0.6) - w * math.sin(0.6)
             sz = -8 + u * math.sin(0.6) + w * math.cos(0.6)
             x = self._x(bi)
-            pv = np.array([2 + 1.1 * x + 0.05 * x * x, -1 + 0.3 * x, 4 - 0.6 * x])
+            pv = self._pv(x)
             ang = int((math.degrees(math.atan2(sz + 8, sx - 30)) % 360) * 16)
             s.update({f"{b}s_x": int((sx + n[bi, 0]) / KB), f"{b}s_y": int((0.5 + n[bi, 1]) / KB),
                       f"{b}s_z": int((sz + n[bi, 2]) / KB), f"{b}s_a": ang,
                       f"{b}p_x": int((pv[0] + n[bi, 3]) / KB), f"{b}p_y": int((pv[1] + n[bi, 4]) / KB),
                       f"{b}p_z": int((pv[2] + n[bi, 5]) / KB), f"{b}p_a": 0})
         for bi, b in enumerate(BR):
-            cord = self.tsign * self.th[bi] * 2.0 if self.cord else 0.0
+            cord = self.wdir * self.th[bi] * 2.0 if self.cord else 0.0
             F = Fs[bi]
             s[f"{b}_xs"] = int(cord * 100)
             s[f"{b}_xp"] = int((cord - (0.3 + F) / KC) * 100)
@@ -220,7 +227,8 @@ class SimDevice:
                     self.duty[i] = 0.0
                     self.pr[i] = {"duty": int(a[3]) / 100, "max_slots": int(a[4]) // 5, "max_deg": float(a[5]),
                                   "thr": float(a[6]), "until": a[7] if len(a) > 7 else "still",
-                                  "hist": [], "th0": self.th[i], "deg": 0.0}
+                                  "hist": [], "th0": self.th[i], "deg": 0.0,
+                                  "bmag0": float(np.linalg.norm(self._pv(self.xa[i])))}
                     self.pr_last[i] = ("none", 0.0)
                     if self.pr[i]["until"] == "move":
                         self.pr_k[i] = 0.0

@@ -55,7 +55,7 @@ inputs are HIGH/HIGH (brake) and that the PWM input shows 20 kHz with its **low*
 |------|--------|--------|
 | 1 | Calibration tab → branch A → **shaft** (cord removed) | ≥ 2 turns per direction, monotonic, residual < ~1° rms |
 | 2 | (your check) lift the protection platform by hand, motor stopped | Magnetic tab: shaft angle barely moves |
-| 3 | Cord on, arm released at the top → **platform** | travel ≈ 6.4 mm, monotonic ≈ 100 %, small hysteresis |
+| 3 | Cord on, arm at the **top** (least cord tension, magnets holding it up) → **platform**, tension direction **−** on rev 1 | travel ≈ 6.4 mm, monotonic ≈ 100 %. If the arm goes up instead, the run stops (`rise`) and nothing is saved |
 | 4 | **Upload latest to device**, then **Show device cal** | `shaft=1 ... platform=1` |
 | 5 | Start stream, Control → A **Pos** 1.0 / 3.0 / 0.5 mm | Control tab: x_shaft follows; x_plat agrees within ~0.1 mm |
 | 6 | Press the head with a finger while holding a position | `x_plat − x_shaft` stays below `brk` (1.0 mm) until the protection really lifts. Use it to tune `ctrl set brk` / `slack` |

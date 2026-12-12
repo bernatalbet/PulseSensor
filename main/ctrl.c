@@ -31,6 +31,7 @@ static const char *TAG = "ctrl";
 #define MANUAL_SLACK_MM 1.0f        /* manual jogs may unwind at most this far above the top */
 #define PARK_TOL_MM     0.15f
 #define PR_N            16          /* probe window: 80 ms */
+#define PR_RISE_MT      1.0f        /* minimum |B| rise of the arm field that means "arm went up" */
 #define PR_STALL_DEG    1.0f        /* less shaft motion than this per window = stall */
 #define PR_STILL_DEG    3.0f        /* "arm still" needs at least this much shaft motion per window
                                      * (~0.1 mm of cord: the arm would clearly move) */
@@ -42,6 +43,9 @@ typedef struct {
     uint8_t shaft_ok;
     /* platform */
     int8_t sign;                    /* motor duty sign that winds the cord */
+    int8_t asign;                   /* direction the calibrated shaft angle moves while winding
+                                     * (rev 1: opposite to the duty sign). Sits in the padding
+                                     * before axis[]: blobs saved before it existed read 0 -> sign */
     float axis[3], center[3];
     float top_deg;                  /* calibrated (wrapped) shaft angle at the top */
     float travel_mm;
@@ -69,6 +73,7 @@ typedef struct {
     float ang_prev, unw, top_unw;
     bool have_xs, have_xp;
     float x_shaft, x_plat, x_target;
+    float rt_x0;                    /* x_shaft when re-tensioning started */
     float p_dc, p_target;
     double p0_acc;
     int p0_n;
@@ -86,6 +91,7 @@ typedef struct {
     float bp[3];                    /* platform (arm) field, mT, latest slot */
     /* probe */
     float pr_duty, pr_max_deg, pr_bthr, pr_unw0, pr_deg;
+    float pr_bmag0;                 /* |B| of the arm field when the probe started */
     float pr_k;                     /* learned arm field change per shaft degree (mT/deg), 0 = unknown */
     int pr_slots, pr_max_slots, pr_i;
     probe_until_t pr_until;
@@ -182,6 +188,11 @@ static float shaft_angle_deg(const cal_data_t *c, float x, float z)
     return wrap180(phi / DEG2RAD + corr);
 }
 
+static inline float ang_sign(const cal_data_t *c)
+{
+    return (c->asign == 1 || c->asign == -1) ? (float)c->asign : (float)c->sign;
+}
+
 static float plat_mm(const cal_data_t *c, const float B[3])
 {
     float s = 0;
@@ -267,12 +278,12 @@ static void estimate(int b, br_t *r, const cal_data_t *c, const sense_sample_t *
             r->ang_prev = r->unw = ang;
             float xdeg = 0;
             if (c->plat_ok) {
-                xdeg = (float)c->sign * wrap180(ang - c->top_deg);
+                xdeg = ang_sign(c) * wrap180(ang - c->top_deg);
                 if (xdeg < -90.0f) {
                     xdeg += 360.0f;      /* stroke < 1 turn: pick the turn inside the stroke */
                 }
             }
-            r->top_unw = r->unw - (float)c->sign * xdeg;
+            r->top_unw = r->unw - ang_sign(c) * xdeg;
             r->est_init = true;
             r->hist_n = 0;
         } else {
@@ -285,7 +296,7 @@ static void estimate(int b, br_t *r, const cal_data_t *c, const sense_sample_t *
             r->hist_n++;
         }
         if (c->plat_ok) {
-            r->x_shaft = (float)c->sign * (r->unw - r->top_unw) * DEG2RAD * R_SPOOL_MM;
+            r->x_shaft = ang_sign(c) * (r->unw - r->top_unw) * DEG2RAD * R_SPOOL_MM;
             r->have_xs = true;
         }
     }
@@ -310,7 +321,11 @@ static void probe_slot(br_t *r, bool mag_ok, action_t *act)
             float da = fabsf(r->unw - r->pr_a[k]);
             float d0 = r->bp[0] - r->pr_b[k][0], d1 = r->bp[1] - r->pr_b[k][1], d2 = r->bp[2] - r->pr_b[k][2];
             float db = sqrtf(d0 * d0 + d1 * d1 + d2 * d2);
-            if (r->pr_until == PROBE_UNTIL_MOVE && db > r->pr_bthr) {
+            float bmag = sqrtf(r->bp[0] * r->bp[0] + r->bp[1] * r->bp[1] + r->bp[2] * r->bp[2]);
+            float rise = fmaxf(PR_RISE_MT, 4.0f * r->pr_bthr);
+            if (r->pr_until != PROBE_UNTIL_NONE && bmag - r->pr_bmag0 > rise) {
+                end = PROBE_RISE;                /* "winding" but the arm went up: releasing */
+            } else if (r->pr_until == PROBE_UNTIL_MOVE && db > r->pr_bthr) {
                 end = PROBE_MOVED;
             } else if (da < PR_STALL_DEG) {
                 end = PROBE_STALL;
@@ -401,10 +416,15 @@ static void control(int b, br_t *r, const cal_data_t *c, bool mag_ok, action_t *
                 r->mode = CTRL_IDLE;
                 r->brake_req = true;
             }
-        } else if (diff > s_cfg.slack && r->mode != CTRL_RETENSION) {
+        } else if (diff > s_cfg.slack) {
             r->fault |= CF_SLACK;
-            r->prev_mode = r->mode;
-            r->mode = CTRL_RETENSION;
+            /* Only a branch that is actively driving re-tensions. An idle branch never
+             * moves by itself: it only reports the fault. */
+            if (r->mode == CTRL_POS || r->mode == CTRL_PRESS || r->mode == CTRL_FORCE) {
+                r->prev_mode = r->mode;
+                r->mode = CTRL_RETENSION;
+                r->rt_x0 = r->x_shaft;
+            }
         }
     }
 
@@ -439,7 +459,16 @@ static void control(int b, br_t *r, const cal_data_t *c, bool mag_ok, action_t *
         return;
     case CTRL_RETENSION:
         u = s_cfg.retension;
-        if (r->x_plat - r->x_shaft < s_cfg.slack * 0.3f) {
+        if (r->x_shaft - r->rt_x0 > 2.0f * s_cfg.slack + 0.5f) {
+            /* Wound well past the measured slack and still not taut: the estimate is
+             * off (calibration), not the cord. Stop instead of winding to the limit. */
+            r->mode = CTRL_IDLE;
+            r->u = 0;
+            act->act = true;
+            act->brake = true;
+            return;
+        }
+        if (r->x_plat - r->x_shaft < s_cfg.slack * 0.5f) {
             ctrl_mode_t back = r->prev_mode;
             r->mode = (back == CTRL_POS || back == CTRL_PRESS || back == CTRL_FORCE) ? back : CTRL_IDLE;
             r->x_target = r->x_shaft;
@@ -679,6 +708,7 @@ esp_err_t ctrl_probe(int b, float duty, uint32_t max_ms, float max_deg, float b_
         r->pr_until = until;
         r->pr_max_slots = (int)(max_ms * 1000u / SENSE_SLOT_US);
         r->pr_unw0 = r->unw;
+        r->pr_bmag0 = sqrtf(r->bp[0] * r->bp[0] + r->bp[1] * r->bp[1] + r->bp[2] * r->bp[2]);
         r->pr_deg = 0;
         r->pr_slots = 0;
         r->pr_i = 0;
@@ -695,8 +725,8 @@ esp_err_t ctrl_probe(int b, float duty, uint32_t max_ms, float max_deg, float b_
 
 const char *ctrl_probe_end_name(probe_end_t e)
 {
-    static const char *n[] = {"none", "still", "moved", "stall", "angle", "timeout", "abort"};
-    return (unsigned)e < 7 ? n[e] : "?";
+    static const char *n[] = {"none", "still", "moved", "stall", "angle", "timeout", "abort", "rise"};
+    return (unsigned)e < sizeof(n) / sizeof(n[0]) ? n[e] : "?";
 }
 
 void ctrl_release_branch(int b)
@@ -935,14 +965,16 @@ esp_err_t ctrl_cal_lut(int b, int start, const int16_t *v, int n)
     return ESP_OK;
 }
 
-esp_err_t ctrl_cal_plat(int b, int sign, const float axis[3], const float center[3],
+esp_err_t ctrl_cal_plat(int b, int sign, int asign, const float axis[3], const float center[3],
                         float top_deg, float travel_mm, int n)
 {
-    if (b < 0 || b >= NUM_BRANCHES || (sign != 1 && sign != -1) || n < 2 || n > TAB_MAX || travel_mm <= 0) {
+    if (b < 0 || b >= NUM_BRANCHES || (sign != 1 && sign != -1) || (asign != 1 && asign != -1) || n < 2 ||
+        n > TAB_MAX || travel_mm <= 0) {
         return ESP_ERR_INVALID_ARG;
     }
     cal_data_t *c = stage(b);
     c->sign = (int8_t)sign;
+    c->asign = (int8_t)asign;
     memcpy(c->axis, axis, sizeof(c->axis));
     memcpy(c->center, center, sizeof(c->center));
     c->top_deg = top_deg;
@@ -1103,10 +1135,11 @@ int ctrl_cal_format(int b, char *buf, size_t n)
         return snprintf(buf, n, "bad branch");
     }
     const cal_data_t *c = &s_cal[b];
-    return snprintf(buf, n, "shaft=%d xc=%.3f zc=%.3f a=%.3f b=%.3f rot=%.4f platform=%d sign=%d "
+    return snprintf(buf, n, "shaft=%d xc=%.3f zc=%.3f a=%.3f b=%.3f rot=%.4f platform=%d sign=%d asign=%d "
                             "top_deg=%.2f travel_mm=%.3f n=%d force=%d src=%s fp_n=%d fs_n=%d "
                             "fp_max=%.2fN@%.1fhPa fs_max=%.2fN@%.3fmm",
-                    c->shaft_ok, c->xc, c->zc, c->a, c->b, c->rot, c->plat_ok, c->sign, c->top_deg,
+                    c->shaft_ok, c->xc, c->zc, c->a, c->b, c->rot, c->plat_ok, c->sign, (int)ang_sign(c),
+                    c->top_deg,
                     c->travel_mm, c->n, c->force_ok, c->f_src ? "stretch" : "pressure", c->fp_n, c->fs_n,
                     c->fp_n ? c->fp_N[c->fp_n - 1] : 0, c->fp_n ? c->fp_x[c->fp_n - 1] : 0,
                     c->fs_n ? c->fs_N[c->fs_n - 1] : 0, c->fs_n ? c->fs_x[c->fs_n - 1] : 0);

@@ -28,6 +28,10 @@ bool sense_running(void) { return true; }
 
 /* ---------------------------------------------------------------- plant */
 #define TS      (-1)        /* duty sign that winds the cord (as in the simulation) */
+#ifndef MDIR
+#define MDIR    1           /* shaft angle direction per positive duty (rev 1 hardware: -1) */
+#endif
+#define WD      (TS * MDIR)  /* shaft angle direction that winds the cord */
 #define F_RET   0.3         /* return magnet, N */
 #define FS      15.0        /* cord force that stalls the motor at 100 % duty, N */
 #define W_FREE  (2 * M_PI * 0.8)  /* rad/s at 100 % duty, unloaded */
@@ -46,7 +50,7 @@ static struct {
 
 static void plant_solve(void)
 {
-    double x_eff = TS * P.th * 2.0 - P.lift;
+    double x_eff = WD * P.th * 2.0 - P.lift;
     double F, x;
     if (P.hold >= 0 && x_eff < P.hold) {            /* arm held down, cord slack */
         P.x_arm = P.hold;
@@ -88,7 +92,7 @@ static void plant_step(double dt)
             double f = 1 - P.F / (FS * fabs(d));
             w *= f > 0 ? f : 0;
         }
-        P.th += w * dt;
+        P.th += MDIR * w * dt;
     }
     plant_solve();
 }
@@ -111,7 +115,7 @@ static void make_sample(sense_sample_t *s)
     double u = 12 * cos(ph), w = 5 * sin(ph);
     double sx = 30 + u * cos(0.6) - w * sin(0.6), sz = -8 + u * sin(0.6) + w * cos(0.6);
     double x = P.x_arm;
-    double B[3] = {2 + 1.1 * x + 0.05 * x * x, -1 + 0.3 * x, 4 - 0.6 * x};
+    double B[3] = {14 - 1.6 * x, -1 + 0.2 * x, -38 + 5.0 * x};   /* = sim_device._pv: strongest at the top */
     const double kb = 133.0 / 32768.0;
     for (int b = 0; b < 3; b++) {
         s->mag[b * 3][0] = (int16_t)lround((sx + 0.03 * nrm()) / kb);
@@ -199,6 +203,8 @@ static void upload_force(int src)
            P.kc, src ? "stretch" : "pressure", n, sx[0], sx[n - 1], sN[0], sN[n - 1], e);
     ctrl_idle(0);
     run(0.2);
+    ctrl_clear(0);     /* holding up to ~8 N on the skin while recording the table may flag a
+                        * stall (by design); the force tests check faults of force control only */
 }
 
 static void load_cal_ex(const char *path, int only_shaft)
@@ -232,7 +238,8 @@ static void load_cal_ex(const char *path, int only_shaft)
         } else if (!strcmp(tok[2], "plat")) {
             float ax[3] = {atof(tok[4]), atof(tok[5]), atof(tok[6])};
             float ce[3] = {atof(tok[7]), atof(tok[8]), atof(tok[9])};
-            e = ctrl_cal_plat(b, atoi(tok[3]), ax, ce, atof(tok[10]), atof(tok[11]), atoi(tok[12]));
+            e = ctrl_cal_plat(b, atoi(tok[3]), n > 13 ? atoi(tok[13]) : atoi(tok[3]), ax, ce, atof(tok[10]),
+                              atof(tok[11]), atoi(tok[12]));
         } else if (!strcmp(tok[2], "tab")) {
             float mm[32], sg[32];
             int m = 0;
@@ -295,6 +302,22 @@ int main(int argc, char **argv)
           s.mode != CTRL_RETENSION,
           "fault=0x%02x mode=%s xs=%.3f xp=%.3f hold=%.2f", s.fault, ctrl_mode_name(s.mode), s.x_shaft, s.x_plat, P.hold);
     P.hold = -1;
+    ctrl_clear(0);
+
+    /* slack seen by an IDLE branch (e.g. a wrong calibration): report only, never drive */
+    ctrl_idle(0);
+    run(0.5);
+    P.hold = P.x_arm;
+    P.th -= WD * 0.5;                   /* shaft released 1 mm behind the controller's back */
+    double th_idle = P.th;
+    run(3.0);
+    s = st();
+    check("idle branch: slack reported, motor not driven", (s.fault & CF_SLACK) && s.mode == CTRL_IDLE &&
+          fabs(P.th - th_idle) < 1e-9,
+          "fault=0x%02x mode=%s dth=%.4f rad", s.fault, ctrl_mode_name(s.mode), P.th - th_idle);
+    P.th += WD * 0.5;
+    P.hold = -1;
+    run(0.5);
     ctrl_clear(0);
 
     /* breakaway */
@@ -385,6 +408,31 @@ int main(int argc, char **argv)
     s = st();
     check("shaft-only re-upload invalidates platform", s.cal_shaft && !s.cal_plat, "cal=%d%d%d",
           s.cal_shaft, s.cal_plat, s.cal_force);
+
+    /* probe (shaft calibration only): the right direction from the top must not trip the
+     * wrong-direction check; the wrong one from half-way down must stop within ~0.5 mm */
+    P.skin = 0; P.lift = 0; P.hold = -1;
+    P.th = 0.05 / (2.0 * WD);            /* top, cord just taut */
+    run(0.5);
+    ctrl_probe(0, TS * 0.4f, 6000, 60, 0.06f, PROBE_UNTIL_MOVE);
+    run(3.0);
+    s = st();
+    check("probe winding from the top: moved", s.probe_end == PROBE_MOVED,
+          "end=%s deg=%.1f arm=%.2f", ctrl_probe_end_name(s.probe_end), s.probe_deg, P.x_arm);
+    ctrl_probe(0, TS * 0.4f, 20000, 330, 0.06f, PROBE_UNTIL_STILL);
+    run(12.0);
+    s = st();
+    check("probe down sweep: still at the bottom, not rise", s.probe_end == PROBE_STILL && P.x_arm > 6.0,
+          "end=%s deg=%.1f arm=%.2f", ctrl_probe_end_name(s.probe_end), s.probe_deg, P.x_arm);
+
+    P.th = 3.0 / (2.0 * WD);             /* arm 3 mm down, cord taut */
+    run(0.5);
+    double x0 = P.x_arm;
+    ctrl_probe(0, -TS * 0.4f, 20000, 330, 0.06f, PROBE_UNTIL_STILL);   /* wrong sign: releases */
+    run(3.0);
+    s = st();
+    check("probe with the wrong sign: rise, little released", s.probe_end == PROBE_RISE && x0 - P.x_arm < 0.5,
+          "end=%s deg=%.1f arm %.2f -> %.2f", ctrl_probe_end_name(s.probe_end), s.probe_deg, x0, P.x_arm);
 
     printf("\n%s (%d failed)\n", g_fail ? "FAILED" : "ALL PASSED", g_fail);
     return g_fail ? 1 : 0;

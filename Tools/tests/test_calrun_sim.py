@@ -62,6 +62,46 @@ def test_shaft_then_platform():
         assert abs(cord_end) < 0.3, cord_end          # released exactly what was wound: no slack
 
 
+def test_rev1_polarity_table_not_mirrored():
+    """Rev 1: a positive duty turns the calibrated shaft angle backwards (all three shaft runs,
+    2026-12-12). The platform table must still put x = 0 at the top (strongest arm field)."""
+    dev = SimDevice(cord=False, motor_dir=-1)
+    try:
+        shaft = calib.to_json(_runner(dev).run_shaft("A", duty=60, seconds=6, both=True))
+    finally:
+        dev.close()
+    assert calrun.motor_dir(shaft) == -1
+    dev = SimDevice(cord=True, tension_sign=-1, motor_dir=-1)
+    try:
+        p = _runner(dev).run_platform("A", duty=40, tension_sign=-1, shaft_cal=shaft)
+        cord_end = dev._cord(0)
+    finally:
+        dev.close()
+    ax, ce = np.array(p["axis"]), np.array(p["center_mT"])
+    sig_top = float(ax @ (SimDevice._pv(0.0) - ce))
+    sig_bot = float(ax @ (SimDevice._pv(6.4) - ce))
+    tab = p["table_signal_mT"]
+    print(f"rev-1 polarity: angle_sign {p['angle_sign']:+d}, travel {p['travel_mm']:.2f} mm, "
+          f"table {tab[0]:.1f}..{tab[-1]:.1f} mT, model top {sig_top:.1f} bottom {sig_bot:.1f}")
+    assert p["angle_sign"] == +1
+    assert abs(p["travel_mm"] - 6.4) < 0.5, p["travel_mm"]
+    assert abs(tab[0] - sig_top) < 1.0 and abs(tab[-1] - sig_bot) < 1.5, (tab[0], tab[-1])
+    assert abs(cord_end) < 0.3, cord_end
+    line = [ln for ln in calrun.upload_lines("A", shaft, p) if " plat " in ln][0]
+    assert line.split()[3] == "-1" and line.split()[-1] == "1", line
+
+
+def test_old_platform_file_refused():
+    old = {"shaft_angle_source": "calibrated", "table_cord_mm": [0, 1], "table_signal_mT": [0, 1],
+           "axis": [1, 0, 0], "center_mT": [0, 0, 0], "tension_sign": -1, "top_angle_deg": 0, "travel_mm": 1}
+    try:
+        calrun.upload_lines("A", None, old)
+    except ValueError as e:
+        print("refused as expected:", e)
+    else:
+        raise AssertionError("a platform file without angle_sign was accepted")
+
+
 def test_wrong_sign_aborts_before_much_slack():
     """Tension given the wrong way round: the take-up unwinds (slack, arm still) and must stop
     within its cap instead of spinning on (the cord would slip off the spool)."""
@@ -80,6 +120,28 @@ def test_wrong_sign_aborts_before_much_slack():
         dev.close()
 
 
+def test_wrong_sign_arm_halfway_down_stops_on_rise():
+    """The 2026-12-12 failure: the arm starts part-way down and the sign releases the cord.
+    The return magnets lift the arm with the cord, so 'take-up' sees motion at once and
+    the old sweep ran the arm up to the top. Now the field rise stops it within ~0.5 mm."""
+    dev = SimDevice(cord=True, tension_sign=-1)
+    try:
+        dev.th[0] = 3.0 / (2.0 * dev.wdir)                 # cord wound 3 mm: arm 3 mm down
+        dev.xa[0] = 3.0
+        try:
+            _runner(dev).run_platform("A", duty=40, tension_sign=+1, shaft_cal=_shaft())
+        except RuntimeError as e:
+            print("aborted as expected:", e)
+            assert "went UP" in str(e), e
+        else:
+            raise AssertionError("arm rising while 'winding' was not detected")
+        released = 3.0 - dev._cord(0)
+        print(f"released {released:.2f} mm before the abort")
+        assert released < 0.6, released
+    finally:
+        dev.close()
+
+
 def test_tension_sign_required():
     dev = SimDevice(cord=True)
     try:
@@ -94,6 +156,9 @@ def test_tension_sign_required():
 
 if __name__ == "__main__":
     test_tension_sign_required()
+    test_old_platform_file_refused()
+    test_rev1_polarity_table_not_mirrored()
     test_wrong_sign_aborts_before_much_slack()
+    test_wrong_sign_arm_halfway_down_stops_on_rise()
     test_shaft_then_platform()
     print("ok")

@@ -161,8 +161,11 @@ class Runner:
     def run_platform(self, b: str, duty: int, tension_sign: int, shaft_cal: dict | None) -> dict:
         """Arm travel calibration with the cord attached.
 
-        Start: arm at the top, cord just taut. The cord is held on the spool by friction:
-        slack can make it slip off, so the run never releases more than it wound.
+        Start: arm at the top (least cord tension, return magnets holding it up), cord just
+        taut. The cord is held on the spool by friction: slack can make it slip off, so the
+        run never releases more than it wound. The arm field is strongest at the top: if it
+        grows while 'winding', the arm is going up (the cord is being released) and the
+        firmware probe brakes at once ('rise').
 
         1. take-up: wind until the arm starts to move (cap 60 deg: wrong direction / loose cord)
         2. down: wind until the arm stops while the shaft still turns (= bottom; the firmware
@@ -176,6 +179,7 @@ class Runner:
             raise ValueError("tension direction must be given (+ or -)")
         if not shaft_cal:
             raise ValueError("needs the shaft calibration (the firmware probe tracks the shaft angle)")
+        A = tension_sign * motor_dir(shaft_cal)       # calibrated-angle direction while winding
         self.coll.reset()
         prev = self.start_fast_stream()
         kb, _ = self.scales()
@@ -186,6 +190,10 @@ class Runner:
         def fail(msg):
             self.dev.command(f"motor {b} brake", check=False)
             raise RuntimeError(msg)
+
+        def wrong_dir(phase):
+            fail(f"{phase}: the arm went UP while winding, so duty {'+' if T > 0 else '-'} releases the cord. "
+                 f"Stopped. Re-run with tension direction {'-' if T > 0 else '+'}, arm at the top")
 
         try:
             self.coll.active = True
@@ -207,6 +215,8 @@ class Runner:
                 wound += deg
                 if end == "moved":
                     break
+                if end == "rise":
+                    wrong_dir("take-up")
                 if end == "stall":
                     stalls = stalls + 1 if d >= duty_max else 0
                     if stalls >= 2:
@@ -230,6 +240,8 @@ class Runner:
                 if end == "still":
                     why = "arm stopped (bottom)"
                     break
+                if end == "rise":
+                    wrong_dir("down sweep")
                 if end == "stall":
                     if d >= duty_max:
                         stalls += 1
@@ -277,17 +289,32 @@ class Runner:
 
         samples, labels = self.coll.snapshot()
         ang = np.unwrap(np.radians(shaft_angle_deg(samples, b, kb, shaft_cal, self.scales()[1])))
-        theta = np.degrees(ang) * tension_sign            # + = tension
+        theta = np.degrees(ang) * A                       # + = cord wound
         mask = np.array([lb == "down" for lb in labels])
         if mask.sum() < 50:
             raise RuntimeError("not enough down-sweep samples")
         B = np.array([[s[f"{b}p_x"], s[f"{b}p_y"], s[f"{b}p_z"]] for s in samples], float) * kb
+        bm = np.linalg.norm(B[mask], axis=1)
+        if bm[-20:].mean() > bm[:20].mean() + 1.0:
+            raise RuntimeError(f"arm field grew during the down sweep ({bm[:20].mean():.1f} -> "
+                               f"{bm[-20:].mean():.1f} mT): the arm went up, i.e. the tension direction "
+                               "is wrong or the arm did not start at the top. Nothing saved")
         res = calib.platform_calibration(theta[mask], B[mask], np.ones(int(mask.sum()), bool))
-        top_unw = res["theta0_deg"] * tension_sign          # theta = sign * unwrapped angle
-        res.update({"branch": b, "tension_sign": tension_sign, "duty": duty,
+        top_unw = res["theta0_deg"] * A                     # theta = A * unwrapped angle
+        res.update({"branch": b, "tension_sign": tension_sign, "angle_sign": A, "duty": duty,
                     "top_angle_deg": float((top_unw + 180.0) % 360.0 - 180.0),
                     "shaft_angle_source": "calibrated"})
         return res
+
+
+def motor_dir(shaft_cal: dict) -> int:
+    """+1 if a positive duty turns the calibrated shaft angle forward, -1 if backward (rev 1:
+    -1 on every branch). The motor polarity and the magnet/sensor orientation are independent,
+    so this comes from the shaft run (segment 0 = positive duty), never from an assumption."""
+    for s in shaft_cal.get("segments", []):
+        if s.get("segment") == 0 and abs(s.get("turns", 0.0)) > 0.5:
+            return 1 if s["turns"] > 0 else -1
+    raise ValueError("the shaft calibration has no forward run: re-run the shaft calibration")
 
 
 def shaft_angle_deg(samples, b, kb, shaft_cal, ang_lsb) -> np.ndarray:
@@ -321,9 +348,12 @@ def upload_lines(branch: str, shaft: dict | None = None, plat: dict | None = Non
         for i in range(1, len(sig)):                              # strictly increasing, and still
             sig[i] = max(sig[i], sig[i - 1] + 1e-4)               # after printing with 5 decimals
         ax, ce = plat["axis"], plat["center_mT"]
+        if "angle_sign" not in plat:
+            raise ValueError("platform calibration from before the angle-direction fix (2026-12-12): "
+                             "its cord axis may be mirrored; re-run it")
         lines.append(f"cal {b} plat {int(plat['tension_sign'])} {ax[0]:.6f} {ax[1]:.6f} {ax[2]:.6f} "
                      f"{ce[0]:.5f} {ce[1]:.5f} {ce[2]:.5f} {plat['top_angle_deg']:.4f} "
-                     f"{plat['travel_mm']:.4f} {len(mm)}")
+                     f"{plat['travel_mm']:.4f} {len(mm)} {int(plat['angle_sign'])}")
         for i in range(0, len(mm), 10):
             pairs = " ".join(f"{m:.4f} {s:.5f}" for m, s in zip(mm[i:i + 10], sig[i:i + 10]))
             lines.append(f"cal {b} tab {i} {pairs}")

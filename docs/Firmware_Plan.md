@@ -105,10 +105,18 @@ non-linearity are fitted jointly. The 256-bin table is averaged over all turns. 
 < 1 turn or a non-monotonic angle are rejected. Synthetic test: a 31° p-p non-linearity
 corrects to 0.25° rms.
 
-**Platform (cord attached, start released at the top).** Tension direction is
-auto-detected. The motor jogs down until the shaft stalls at the stop (low duty limits
-the force), then up until slack (the arm stops following), then winds back. Slack samples
-are excluded, and the top (x = 0) is where the arm starts to move. The table maps the
+**Platform (cord attached, start at the top).** Top = least cord tension, the return
+magnets hold the arm up; winding the cord pulls the arm down (sensor head out). The
+tension direction is given, never detected by trial (rev 1: **−** winds); the cord is held
+on the spool by friction, so the run never releases more than it wound. The direction in
+which the calibrated shaft angle moves for a positive duty is taken from the shaft run
+(rev 1: backwards on all branches) and stored as `asign`; motor polarity and magnet
+orientation are independent, so it is never assumed. Firmware probes
+(`ctrl <b> probe`, 200 Hz, brake within 80 ms): take-up until the arm moves (60° cap),
+down until the arm stops while the shaft turns, then release exactly the wound angle. The
+arm field is strongest at the top, so a probe that should wind stops at once if |B| rises
+(`rise`: wrong sign, the cord is being released), and a table whose field grew along the
+down sweep is refused. The top (x = 0) is where the arm starts to move; the table maps the
 platform field (projected on its main axis) to cord travel.
 
 Open check (yours): lift the protection platform by hand with the motor stopped and see
