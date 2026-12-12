@@ -28,13 +28,14 @@
 #define SENSE_SLOT_US       5000
 #define SENSE_SLOT_HZ       (1000000 / SENSE_SLOT_US)      /* 200 Hz, everything */
 
-/* TMAG lanes (board routing). Lane of branch b = b * 3 + index.
- *   shaft TMAG    : SDA1 (with pressure sensor 1, on the arm PCB)
- *   platform TMAG : SDA3 (with pressure sensor 3; the TMAG is on the main PCB) */
+/* TMAG lanes (board routing). Lane of branch b = b * 3 + index; lane = physical
+ * position of the pressure sensor (see board_pins.h).
+ *   shaft TMAG    : lane 1 (net SDA1, with the first pressure sensor, on the arm PCB)
+ *   platform TMAG : lane 2 (net SDA3, with the middle pressure sensor; TMAG on the main PCB) */
 #define SENSE_SHAFT_IDX     0
-#define SENSE_PLAT_IDX      2
+#define SENSE_PLAT_IDX      1
 #define SENSE_SHAFT_LANES   PBUS_POS1
-#define SENSE_PLAT_LANES    PBUS_POS3
+#define SENSE_PLAT_LANES    PBUS_POS2
 #define SENSE_TMAG_LANES    (SENSE_SHAFT_LANES | SENSE_PLAT_LANES)
 
 typedef struct {
@@ -89,3 +90,10 @@ void      sense_set_press(int fs_hpa, int avg);      /* fs 1260|4060, avg 4..512
 void      sense_set_plane(bool platform, tmag_plane_t p);
 void      sense_set_mag_avg(uint8_t conv_avg);       /* 0..5 = 1x..32x */
 void      sense_describe(char *buf, size_t n);
+
+/* Pressure zero, per sensor, in NVS (subtracted from every frame). Capture with the arms
+ * parked at the top and nothing touching. common_only: keep the stored per-sensor
+ * offsets and shift them all by the mean change (ambient drift); RAM only. */
+esp_err_t sense_zero_capture(float seconds, bool common_only, char *rep, size_t n);
+esp_err_t sense_zero_clear(void);
+bool      sense_zero_get(float hpa[PBUS_NUM_LANES]);      /* false: no zero set */

@@ -39,18 +39,22 @@
 #define PIN_M3_R            13
 
 /* ---- Parallel bit-banged I2C (all in GPIO bank 1: GPIO32..53) ----
- * Lane index 0..8 = A1,A2,A3,B1,B2,B3,C1,C2,C3. The pins span GPIO34..42 but
- * the order is permuted by the routing; pbus maps lanes <-> pad bits. */
+ * Lane index 0..8 = A1,A2,A3,B1,B2,B3,C1,C2,C3, where the digit is the PHYSICAL
+ * position of the pressure sensor along the arm (1 = first, 2 = middle, 3 = last).
+ * The schematic nets are numbered differently: net SDA3 (pressure sensor + platform
+ * TMAG) reaches the MIDDLE sensor, net SDA2 the last one (checked by pressing each
+ * sensor, 2026-12-12). Lane n = position n, so the platform TMAG sits on lane 2.
+ * The pins span GPIO34..42 in a permuted order; pbus maps lanes <-> pad bits. */
 #define PIN_PBUS_SCL        33  /* push-pull + 200R series, shared by 15 sensors */
-#define PIN_SDA_A1          34
-#define PIN_SDA_A2          36
-#define PIN_SDA_A3          35
+#define PIN_SDA_A1          34  /* net SDA_A1: P1 + shaft TMAG */
+#define PIN_SDA_A2          35  /* net SDA_A3: P(middle) + platform TMAG */
+#define PIN_SDA_A3          36  /* net SDA_A2: P(last) */
 #define PIN_SDA_B1          39
-#define PIN_SDA_B2          38
-#define PIN_SDA_B3          37
+#define PIN_SDA_B2          37  /* net SDA_B3 */
+#define PIN_SDA_B3          38  /* net SDA_B2 */
 #define PIN_SDA_C1          42
-#define PIN_SDA_C2          41
-#define PIN_SDA_C3          40
+#define PIN_SDA_C2          40  /* net SDA_C3 */
+#define PIN_SDA_C3          41  /* net SDA_C2 */
 #define PBUS_SDA_PINS       { PIN_SDA_A1, PIN_SDA_A2, PIN_SDA_A3, \
                               PIN_SDA_B1, PIN_SDA_B2, PIN_SDA_B3, \
                               PIN_SDA_C1, PIN_SDA_C2, PIN_SDA_C3 }

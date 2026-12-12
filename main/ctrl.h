@@ -29,7 +29,21 @@ typedef enum {
     CTRL_RETENSION,     /* automatic: slack detected, winding back */
     CTRL_RELIEF,        /* automatic: overpressure / overload, releasing */
     CTRL_FORCE,         /* hold a force in N (needs the force calibration) */
+    CTRL_PROBE,         /* calibration: drive at a fixed duty until an end condition (ctrl_probe) */
 } ctrl_mode_t;
+
+/* Probe end conditions (why the last probe stopped). */
+typedef enum {
+    PROBE_NONE = 0,     /* never run / running */
+    PROBE_STILL,        /* shaft turned but the arm (platform TMAG) did not: limit reached */
+    PROBE_MOVED,        /* the arm started to move (until = move) */
+    PROBE_STALL,        /* shaft did not turn (friction or full tension) */
+    PROBE_ANGLE,        /* angle budget used */
+    PROBE_TIMEOUT,
+    PROBE_ABORT,        /* sensor error / sampling stopped / taken over */
+} probe_end_t;
+
+typedef enum { PROBE_UNTIL_NONE = 0, PROBE_UNTIL_STILL, PROBE_UNTIL_MOVE } probe_until_t;
 
 #define CF_SLACK        0x01
 #define CF_BREAKAWAY    0x02    /* latched */
@@ -52,6 +66,8 @@ typedef struct {
     float travel_mm;
     bool cal_force, have_f;
     float f_est, f_target;      /* N */
+    probe_end_t probe_end;
+    float probe_deg;            /* shaft angle turned by the last probe (deg, >= 0) */
 } ctrl_status_t;
 
 esp_err_t ctrl_init(void);                  /* loads calibration from NVS, hooks the sense task */
@@ -61,9 +77,25 @@ esp_err_t ctrl_idle(int b);                 /* brake, IDLE */
 esp_err_t ctrl_pos(int b, float mm);
 esp_err_t ctrl_press(int b, float hpa);
 esp_err_t ctrl_force(int b, float newton);
+/* Calibration probe (needs the shaft calibration and sampling running; no platform
+ * calibration). Drives at duty (-1..1, motor sign) and brakes, within one 80 ms window,
+ * when: the shaft stalls (< 1 deg / 80 ms); until=still: the shaft turned >= 3 deg but the
+ * arm field changed less than half of what it changes for that shaft angle while it follows
+ * the cord (rate learned since the last until=move probe; windows where that expected change
+ * is < 2 x b_thr_mT are too slow to tell and are skipped; before the rate is known: < b_thr_mT);
+ * until=move: the arm field changed > b_thr_mT; max_deg of shaft angle is used; or max_ms. */
+esp_err_t ctrl_probe(int b, float duty, uint32_t max_ms, float max_deg, float b_thr_mT, probe_until_t until);
+const char *ctrl_probe_end_name(probe_end_t e);
 void      ctrl_clear(int b);                /* clear faults */
 void      ctrl_release_branch(int b);       /* manual motor command: hand the motor over */
-void      ctrl_all_idle(void);
+void      ctrl_all_idle(void);               /* hand all motors over (does not stop them) */
+void      ctrl_stop_all(void);               /* all IDLE + brake */
+bool      ctrl_manual_needs_sampling(int b); /* calibrated + guard on: manual jogs are watched */
+
+/* Parking (arms to the top, x = 0) needs sampling running. begin: start it on every fully
+ * calibrated branch, returns the branch mask; pending: branches still on their way. */
+uint8_t   ctrl_park_begin(void);
+uint8_t   ctrl_park_pending(uint8_t mask);
 void      ctrl_link_lost(void);             /* host gone: branches under control go back to the top */
 void      ctrl_zero(void);                  /* re-capture pressure baselines */
 void      ctrl_guard(bool on);

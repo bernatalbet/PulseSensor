@@ -89,6 +89,12 @@ Total: 15 I²C devices with fixed or colliding addresses. They are reached throu
 | SDA2   | Pressure sensor P2 only |
 | SDA3   | Pressure sensor P3 + **platform** TMAG (main PCB) |
 
+**Physical order ≠ net number.** Along the arm the sensors sit in the order net SDA1, SDA3,
+SDA2 (net SDA3 reaches the middle sensor; checked by pressing each one). The firmware
+numbers lanes by **physical position**, so lane A1/A2/A3 = first/middle/last sensor
+and the platform TMAG appears on lane **2** (A2, B2, C2). Every tool (`press`, `id`,
+stream columns `pA1..pC3`, GUI matrix) uses this numbering.
+
 The SDA GPIOs run open-drain, each with its own 4.7 kΩ pull-up to the switched sensor rail.
 
 ### 2.2 TMI8118 truth table (inverted logic)
@@ -153,9 +159,9 @@ the other; the low time of the PWM is the drive time (slow decay into brake).
 | 18   | BAT_CHG        | In, internal pull-up       | BQ24040 CHG, low = charging |
 | 19/20| USB D−/D+      | USB-Serial-JTAG            | Module pins 23/24: flash, debug, console |
 | 33   | I2C_SCL_G      | Push-pull out              | Shared by all 15 sensors (200 Ω series) |
-| 34/36/35 | I2C_SDA_A1/A2/A3 | Open-drain           | Branch A |
-| 39/38/37 | I2C_SDA_B1/B2/B3 | Open-drain           | Branch B |
-| 42/41/40 | I2C_SDA_C1/C2/C3 | Open-drain           | Branch C |
+| 34/36/35 | I2C_SDA_A1/A2/A3 (nets) | Open-drain    | Branch A; firmware lanes A1/A2/A3 = GPIO 34/35/36 |
+| 39/38/37 | I2C_SDA_B1/B2/B3 (nets) | Open-drain    | Branch B; firmware lanes B1/B2/B3 = GPIO 39/37/38 |
+| 42/41/40 | I2C_SDA_C1/C2/C3 (nets) | Open-drain    | Branch C; firmware lanes C1/C2/C3 = GPIO 42/40/41 |
 | 43/44| TXD0/RXD0      | Unused (using USB instead right now)                     | Module pins 39/40 |
 
 **Power-domain rule:** while the sensor rail is off (VCC_EN high), SCL (IO33) and all 6
@@ -248,4 +254,24 @@ stateDiagram-v2
 - Inner loop: shaft angle (TMAG, LUT-corrected) → motor PWM.
 - Outer loop (optional): DC pressure (low-pass of the 3 sensors) → shaft angle setpoint.
 - Safety: breakaway detection (height vs. predicted height), stall detection (PWM applied
-  but no shaft motion), shaft travel limits, max pressure limit, max drive time.
+  but no shaft motion), stroke limits on **both** the shaft and the platform position
+  (the gearbox keeps winding and stretching the cord after the platform has bottomed
+  out), max pressure limit, max drive time.
+- Manual `motor` jogs on a fully calibrated branch are watched by the same stroke limits
+  and need sampling running (`stream on`), unless `ctrl guard off`. `stream off` brakes
+  every motor (no sampling = no control loop).
+- **Parking:** the arms go to the top (x = 0, lowest cord tension) before the rail is
+  switched off: deep sleep, low-battery shutdown, USB removal, `rail off`, `reboot`
+  (`ctrl park` does it on demand, 8 s timeout). The device never powers down with an
+  arm pressing, so it can always assume the arms start at the top.
+- Shaft position: single-turn absolute angle (ellipse + 256-point LUT, `cal`), the turn
+  is re-derived every time sampling starts (the stroke is < 1 turn).
+
+### 4.5 Stored calibration (NVS)
+
+| Data | Command | Notes |
+|------|---------|-------|
+| Shaft angle (ellipse + LUT), per branch | `cal <b> shaft/lut/commit` (GUI: Calibration) | Cord detached, motor at 80 %: ~25 rpm, 18–26° p-p non-linearity → ~2° rms |
+| Platform = arm travel (top, travel, height table), per branch | `cal <b> plat/tab/commit` (GUI: Calibration) | Start with the arm at the top, cord just taut; tension direction given (rev 1: **−**). Firmware `ctrl <b> probe` drives continuously and brakes within ~80 ms: take-up until the arm moves (cap 60°), down until the arm stops while the shaft turns (rate-relative, speed independent), then releases exactly what it wound (the cord is held by friction and slips off with slack; the arm may not rise by itself). Table from the down sweep only |
+| Force tables, per branch | `cal <b> force/fp/fs` | Rubber on a scale |
+| Pressure zero, per sensor | `press zero` / `press zero show` / `press zero clear` | Arms parked, nothing touching. Subtracted from every frame; sent as `#ZERO` in the stream header. `press zero common` shifts all 9 by the mean change (ambient drift), RAM only |

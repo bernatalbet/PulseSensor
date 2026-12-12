@@ -51,6 +51,16 @@ static void send_header(proto_io_t *io)
                      "acc_mg_per_lsb=%.3f gyr_mdps_per_lsb=%.1f mag_mT_full_scale=%.0f ang_lsb_per_deg=%d\n",
                  SENSE_SLOT_HZ, s_div, lps28_lsb_per_hpa(), IMU_ACC_MG_PER_LSB, IMU_GYR_MDPS_PER_LSB,
                  TMAG_FULL_SCALE_MT, TMAG_ANGLE_LSB_DEG);
+
+    /* Pressure zero already subtracted from the p columns (hPa per lane; set=0: raw absolute). */
+    float z[PBUS_NUM_LANES];
+    bool zok = sense_zero_get(z);
+    n = snprintf(b, sizeof(b), "#ZERO set=%d", zok);
+    for (int l = 0; l < PBUS_NUM_LANES; l++) {
+        n += snprintf(b + n, sizeof(b) - n, " %s=%.3f", pbus_lane_name(l), z[l]);
+    }
+    n += snprintf(b + n, sizeof(b) - n, "\n");
+    io->write(io, b, (size_t)n);
 }
 
 static void stream_task(void *arg)

@@ -1,5 +1,6 @@
 #include "sense.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +15,7 @@
 #include "esp_log.h"
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
+#include "nvs.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
@@ -44,6 +46,15 @@ static tmag_plane_t s_plane_shaft = TMAG_ANGLE_XZ;
 static tmag_plane_t s_plane_plat = TMAG_ANGLE_OFF;   /* height uses raw XYZ + LUT */
 static uint8_t s_mavg = 3;              /* 8x */
 static uint8_t s_mavg_cfg = 3;          /* the value the sensors were configured with */
+
+/* Pressure zero (NVS): per-sensor reading with the arms parked and nothing touching
+ * (silicone pre-tension + ambient at capture time). Subtracted from every frame, in
+ * LSB of the active full scale (recomputed when the scale changes). */
+static float s_zero_hpa[PBUS_NUM_LANES];
+static int32_t s_zero_lsb[PBUS_NUM_LANES];
+static bool s_zero_ok;
+#define ZERO_NVS_NS     "press"
+#define ZERO_NVS_KEY    "zero"
 
 /* ------------------------------------------------------------------ timer */
 
@@ -82,6 +93,55 @@ static void read_pressure(sense_sample_t *s)
     pbus_lanes_t ack = lps28_read(PBUS_ALL, s->p, s->pt, &rdy);
     s->p_nack = PBUS_ALL & ~ack;
     s->p_stale = ack & ~rdy;
+    if (s_zero_ok) {
+        for (int l = 0; l < PBUS_NUM_LANES; l++) {
+            if (ack & (1u << l)) {
+                s->p[l] -= s_zero_lsb[l];
+            }
+        }
+    }
+}
+
+static void zero_apply(void)
+{
+    const float k = lps28_lsb_per_hpa();
+    for (int l = 0; l < PBUS_NUM_LANES; l++) {
+        s_zero_lsb[l] = s_zero_ok ? (int32_t)lroundf(s_zero_hpa[l] * k) : 0;
+    }
+}
+
+static void zero_load(void)
+{
+    nvs_handle_t h;
+    s_zero_ok = false;
+    if (nvs_open(ZERO_NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        size_t len = sizeof(s_zero_hpa);
+        s_zero_ok = nvs_get_blob(h, ZERO_NVS_KEY, s_zero_hpa, &len) == ESP_OK && len == sizeof(s_zero_hpa);
+        nvs_close(h);
+    }
+    if (!s_zero_ok) {
+        memset(s_zero_hpa, 0, sizeof(s_zero_hpa));
+    }
+    zero_apply();
+    ESP_LOGI(TAG, "pressure zero %s", s_zero_ok ? "loaded" : "not set (raw absolute hPa)");
+}
+
+static esp_err_t zero_save(void)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(ZERO_NVS_NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = s_zero_ok ? nvs_set_blob(h, ZERO_NVS_KEY, s_zero_hpa, sizeof(s_zero_hpa)) : nvs_erase_key(h, ZERO_NVS_KEY);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        err = ESP_OK;
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    return err;
 }
 
 /* t_trig: when tmag_trigger() ran, trig_ack: lanes that ACKed it. Waits for the
@@ -208,6 +268,7 @@ static void sense_task(void *arg)
 esp_err_t sense_init(void)
 {
     s_op = xSemaphoreCreateMutex();
+    zero_load();
     BaseType_t ok = xTaskCreatePinnedToCore(sense_task, "sense", 6144, NULL,
                                             configMAX_PRIORITIES - 2, &s_task, 1);
     return ok == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
@@ -220,6 +281,7 @@ esp_err_t sense_configure(char *report, size_t n)
     }
     xSemaphoreTake(s_op, portMAX_DELAY);
     pbus_lanes_t p = lps28_config(PBUS_ALL, s_fs, s_avg);
+    zero_apply();                           /* LSB per hPa follows the full scale */
     pbus_lanes_t ms = tmag_config(SENSE_SHAFT_LANES, s_plane_shaft, s_mavg);
     pbus_lanes_t mp = tmag_config(SENSE_PLAT_LANES, s_plane_plat, s_mavg);
     s_mavg_cfg = s_mavg;
@@ -345,4 +407,85 @@ void sense_describe(char *buf, size_t n)
              SENSE_SLOT_HZ, s_fs == LPS28_FS_4060 ? 4060 : 1260,
              lps28_avg_samples(s_avg), 1 << s_mavg, tmag_plane_name(s_plane_shaft),
              tmag_plane_name(s_plane_plat), s_running);
+}
+
+/* ------------------------------------------------------------------ pressure zero */
+
+esp_err_t sense_zero_capture(float seconds, bool common_only, char *rep, size_t n)
+{
+    const bool running = s_running;
+    const float k = lps28_lsb_per_hpa();
+    const int frames = running ? (int)(seconds * SENSE_SLOT_HZ) : (int)(seconds * 20);
+    double acc[PBUS_NUM_LANES] = {0};
+    int cnt = 0;
+    uint32_t last_seq = UINT32_MAX;
+    static sense_sample_t s;
+    for (int i = 0; cnt < frames && i < frames * 4; i++) {
+        if (running) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
+        esp_err_t err = sense_get(&s);
+        if (err == ESP_ERR_NOT_FINISHED) {
+            continue;
+        }
+        if (err != ESP_OK) {
+            return err;
+        }
+        if (running && s.seq == last_seq) {
+            continue;
+        }
+        last_seq = s.seq;
+        if (s.p_nack || s.p_stale) {
+            continue;
+        }
+        for (int l = 0; l < PBUS_NUM_LANES; l++) {
+            acc[l] += (double)(s.p[l] + s_zero_lsb[l]) / k;   /* undo the active zero */
+        }
+        cnt++;
+    }
+    if (cnt < frames / 2 || cnt < 5) {
+        snprintf(rep, n, "only %d good frames (sensor NACK?)", cnt);
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    float z[PBUS_NUM_LANES];
+    for (int l = 0; l < PBUS_NUM_LANES; l++) {
+        z[l] = (float)(acc[l] / cnt);
+    }
+    if (common_only) {
+        /* Keep the per-sensor differences, follow the ambient: shift all by the mean change. */
+        if (!s_zero_ok) {
+            snprintf(rep, n, "no stored zero to shift (use: press zero)");
+            return ESP_ERR_INVALID_STATE;
+        }
+        float d = 0;
+        for (int l = 0; l < PBUS_NUM_LANES; l++) {
+            d += z[l] - s_zero_hpa[l];
+        }
+        d /= PBUS_NUM_LANES;
+        for (int l = 0; l < PBUS_NUM_LANES; l++) {
+            z[l] = s_zero_hpa[l] + d;
+        }
+    }
+    portENTER_CRITICAL(&s_mux);
+    memcpy(s_zero_hpa, z, sizeof(z));
+    s_zero_ok = true;
+    portEXIT_CRITICAL(&s_mux);
+    zero_apply();
+    esp_err_t err = common_only ? ESP_OK : zero_save();     /* common-mode shift: RAM only */
+    snprintf(rep, n, "frames=%d saved=%d", cnt, !common_only && err == ESP_OK);
+    return err;
+}
+
+esp_err_t sense_zero_clear(void)
+{
+    s_zero_ok = false;
+    memset(s_zero_hpa, 0, sizeof(s_zero_hpa));
+    zero_apply();
+    return zero_save();
+}
+
+bool sense_zero_get(float hpa[PBUS_NUM_LANES])
+{
+    memcpy(hpa, s_zero_hpa, sizeof(s_zero_hpa));
+    return s_zero_ok;
 }

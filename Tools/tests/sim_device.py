@@ -10,6 +10,9 @@ Per branch:
   - pressure sensors: 20 hPa per N of contact force + arterial pulse whose amplitude
     depends on the hold-down force (peak at an optimal force, as in tonometry)
 cord=False removes the cord (free shaft, platform stays at the top).
+sticky_arm=True: the arm does not rise by itself when the cord is released (it follows the
+cord down only). friction=True: the shaft needs more duty at some angles (up to 50 %).
+`ctrl <b> probe ...` follows the firmware probe (80 ms window end checks).
 """
 from __future__ import annotations
 
@@ -29,8 +32,14 @@ KC = 30.0                                   # cord/structure stiffness N/mm (str
 
 class SimDevice:
     def __init__(self, cord=True, tension_sign=-1, speed_rps_per_duty=0.8, seed=0,
-                 contact_mm=1.5, rubber_k=3.0, f_opt=(2.0, 2.5, 3.0)):
+                 contact_mm=1.5, rubber_k=3.0, f_opt=(2.0, 2.5, 3.0), sticky_arm=False, friction=False):
         self.cord = cord
+        self.sticky = sticky_arm
+        self.friction = friction
+        self.xa = [0.0, 0.0, 0.0]            # arm position (mm, 0 = top)
+        self.pr = [None, None, None]         # running probe state
+        self.pr_last = [("none", 0.0)] * 3
+        self.pr_k = [0.0, 0.0, 0.0]
         self.tsign = tension_sign
         self.k = 2 * math.pi * speed_rps_per_duty
         self.rng = np.random.default_rng(seed)
@@ -57,9 +66,51 @@ class SimDevice:
 
     # ---- physics
     def _x(self, i):
-        if not self.cord:
-            return 0.0
-        return float(np.clip(self.tsign * self.th[i] * 2.0, 0.0, 6.4))
+        return self.xa[i] if self.cord else 0.0
+
+    def _cord(self, i):
+        return self.tsign * self.th[i] * 2.0
+
+    def _drive(self, i, duty, dt):
+        if self.friction and abs(duty) < 0.35 + 0.15 * max(0.0, math.sin(3 * self.th[i])):
+            return                                          # stuck at this angle
+        dth = self.k * duty * dt
+        if self.cord and self.tsign * dth > 0 and self.xa[i] >= 6.4 and self._cord(i) >= 6.6:
+            dth = 0.0                                       # stalled: cord fully stretched at the bottom
+        self.th[i] += dth
+
+    @staticmethod
+    def _pv(x):
+        return np.array([2 + 1.1 * x + 0.05 * x * x, -1 + 0.3 * x, 4 - 0.6 * x])
+
+    def _probe_slot(self, i):
+        p = self.pr[i]
+        end = None
+        if len(p["hist"]) >= 16:
+            th0, xa0 = p["hist"][-16]
+            da = abs(math.degrees(self.th[i] - th0))
+            db = float(np.linalg.norm(self._pv(self.xa[i]) - self._pv(xa0))) + abs(self.rng.normal(0, 0.03))
+            if p["until"] == "move" and db > p["thr"]:
+                end = "moved"
+            elif da < 1.0:
+                end = "stall"
+            elif p["until"] == "still" and da >= 3.0:
+                k = self.pr_k[i]
+                decide = k <= 0 or k * da >= 2 * p["thr"]
+                lim = 0.5 * k * da if k > 0 else p["thr"]
+                if decide and db < lim:
+                    end = "still"
+                elif db > 2 * p["thr"]:
+                    self.pr_k[i] = k + 0.05 * (db / da - k) if k > 0 else db / da
+        p["hist"].append((self.th[i], self.xa[i]))
+        p["deg"] = abs(math.degrees(self.th[i] - p["th0"]))
+        if end is None and p["deg"] >= p["max_deg"]:
+            end = "angle"
+        if end is None and len(p["hist"]) >= p["max_slots"]:
+            end = "timeout"
+        if end:
+            self.pr_last[i] = (end, p["deg"])
+            self.pr[i] = None
 
     def true_force(self, b: str) -> float:
         return self.rubber_k * max(0.0, self._x(BR.index(b)) - self.contact)
@@ -72,11 +123,15 @@ class SimDevice:
                 d = th_t - self.th[i]
                 lim = self.k * 0.6 * dt
                 self.th[i] += max(-lim, min(lim, d))
+            elif self.pr[i] is not None:
+                self._drive(i, self.pr[i]["duty"], dt)
             elif now < self.until[i] and self.duty[i]:
-                dth = self.k * self.duty[i] * dt
-                if self.cord and self.tsign * dth > 0 and self._x(i) >= 6.4:
-                    dth = 0.0                               # stalled at the bottom
-                self.th[i] += dth
+                self._drive(i, self.duty[i], dt)
+            c = float(np.clip(self._cord(i), 0.0, 6.4))
+            if c >= self.xa[i] or not self.sticky:          # the cord pulls the arm down
+                self.xa[i] = c
+            if self.pr[i] is not None:
+                self._probe_slot(i)
 
     def _pulse(self, i, F):
         """Arterial pressure seen by sensor lane i (hPa): beat waveform x amplitude(F)."""
@@ -154,9 +209,22 @@ class SimDevice:
                 return Reply(True, "stream=0")
             if a[0] == "ctrl":
                 if len(a) == 1:
-                    lines = [f"{b} mode={'pos' if self.target[i] is not None else 'idle'} fault=- travel=6.40"
+                    lines = [f"{b} mode={'probe' if self.pr[i] else 'pos' if self.target[i] is not None else 'idle'}"
+                             f" fault=- travel=6.40 probe={self.pr_last[i][0] if not self.pr[i] else 'none'}"
+                             f" probe_deg={(self.pr[i]['deg'] if self.pr[i] else self.pr_last[i][1]):.1f}"
                              for i, b in enumerate(BR)]
                     return Reply(True, "guard=1", lines)
+                if len(a) >= 7 and a[2] == "probe":
+                    i = BR.index(a[1])
+                    self.target[i] = None
+                    self.duty[i] = 0.0
+                    self.pr[i] = {"duty": int(a[3]) / 100, "max_slots": int(a[4]) // 5, "max_deg": float(a[5]),
+                                  "thr": float(a[6]), "until": a[7] if len(a) > 7 else "still",
+                                  "hist": [], "th0": self.th[i], "deg": 0.0}
+                    self.pr_last[i] = ("none", 0.0)
+                    if self.pr[i]["until"] == "move":
+                        self.pr_k[i] = 0.0
+                    return Reply(True, "probe=1")
                 bs = list(BR) if a[1] == "all" else [a[1]] if a[1] in BR else []
                 for b in bs:
                     i = BR.index(b)
@@ -184,6 +252,9 @@ class SimDevice:
             if a[0] == "motor":
                 i = BR.index(a[1]) if a[1] in BR else 0
                 self.target[i] = None
+                if self.pr[i] is not None:
+                    self.pr_last[i] = ("abort", self.pr[i]["deg"])
+                    self.pr[i] = None
                 if a[2] in ("brake", "coast"):
                     self.duty[i], self.until[i] = 0.0, 0.0
                 else:

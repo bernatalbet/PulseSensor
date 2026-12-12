@@ -142,102 +142,151 @@ class Runner:
         return res
 
     # -- platform -------------------------------------------------------------------
-    def run_platform(self, b: str, duty: int, step_ms: int, max_steps: int,
-                     tension_sign: int | None, shaft_cal: dict | None) -> dict:
+    def probe(self, b: str, duty: int, max_ms: int, max_deg: float, b_thr: float, until: str,
+              label: str | None) -> tuple[str, float]:
+        """One firmware probe (ctrl <b> probe ...): drives continuously and brakes within
+        ~80 ms of its end condition. Returns (end, shaft degrees turned)."""
+        self.coll.phase = label
+        self.cmd(f"ctrl {b} probe {duty} {int(max_ms)} {max_deg:.1f} {b_thr:.4f} {until}")
+        end_t = time.monotonic() + max_ms / 1000 + 2.0
+        while True:
+            self.sleep(0.04, b)
+            st = _ctrl_status(self.dev, b)
+            if st.get("mode") != "probe":
+                return st.get("probe", "abort"), float(st.get("probe_deg", 0.0))
+            if time.monotonic() > end_t:
+                self.dev.command(f"motor {b} brake", check=False)
+                raise RuntimeError("probe did not finish")
+
+    def run_platform(self, b: str, duty: int, tension_sign: int, shaft_cal: dict | None) -> dict:
+        """Arm travel calibration with the cord attached.
+
+        Start: arm at the top, cord just taut. The cord is held on the spool by friction:
+        slack can make it slip off, so the run never releases more than it wound.
+
+        1. take-up: wind until the arm starts to move (cap 60 deg: wrong direction / loose cord)
+        2. down: wind until the arm stops while the shaft still turns (= bottom; the firmware
+           brakes within ~80 ms, so the cord is barely stretched), or a stall at max duty.
+           Friction varies with the shaft angle: a stall gets +10 % duty and a retry.
+        3. up: release exactly the angle wound in 1 + 2 (the arm may not follow all the way
+           up by itself: the cord can only pull it down).
+        The table comes from the down sweep only (cord taut, the arm follows the cord).
+        """
+        if tension_sign not in (1, -1):
+            raise ValueError("tension direction must be given (+ or -)")
+        if not shaft_cal:
+            raise ValueError("needs the shaft calibration (the firmware probe tracks the shaft angle)")
         self.coll.reset()
         prev = self.start_fast_stream()
         kb, _ = self.scales()
-        step_wait = step_ms / 1000 + 0.08
+        duty_max = min(duty + 20, 75)
+        TAKEUP_MAX_DEG, DOWN_MAX_DEG = 60.0, 330.0
+        T = tension_sign
 
-        def step(sign: int, label: str):
-            i0 = self.coll.mark()
-            self.coll.phase = label
-            B0, _, a0 = self.recent(b, 0.05, kb, shaft_cal)
-            self.cmd(f"motor {b} {sign * duty} {step_ms}")
-            self.sleep(step_wait, b)
-            B1, _, a1 = self.recent(b, 0.05, kb, shaft_cal)
-            da = (a1 - a0 + 180) % 360 - 180
-            return i0, float(np.linalg.norm(B1 - B0)), da
+        def fail(msg):
+            self.dev.command(f"motor {b} brake", check=False)
+            raise RuntimeError(msg)
 
         try:
             self.coll.active = True
-            self.sleep(0.4)
+            self.sleep(0.5)
             _, Brest, _ = self.recent(b, 0.4, kb, shaft_cal)
-            thr_b = max(0.05, 6 * float(np.linalg.norm(Brest.std(axis=0))))
-            thr_a = 0.5
-            self.log(f"platform {b}: noise threshold {thr_b:.3f} mT")
+            # an 80 ms window compares two single frames: noise of a difference, with margin
+            thr_b = max(0.06, 5 * float(np.linalg.norm(Brest.std(axis=0))))
+            self.log(f"platform {b}: arm noise threshold {thr_b:.3f} mT, tension "
+                     f"{'+' if T > 0 else '-'}, duty {duty}..{duty_max} %")
+            wound = 0.0
 
-            if tension_sign is None:          # start must be the top (fully released)
-                _, dB, _ = step(+1, None)
-                if dB > thr_b:
-                    tension_sign = +1
-                else:
-                    # '+' released (slack created): '-' first takes the slack up
-                    for _ in range(4):
-                        _, dB, _ = step(-1, None)
-                        if dB > thr_b:
-                            tension_sign = -1
-                            break
-                    else:
-                        raise RuntimeError("platform does not move in either direction "
-                                           "(cord attached? start from the released top position)")
-                self.log(f"tension direction: {'+' if tension_sign > 0 else '-'}")
-                # back to the top before the sweep
-                for _ in range(max_steps):
-                    _, dB, _ = step(-tension_sign, None)
-                    if dB < thr_b:
-                        break
-
-            # down sweep (tension) until the shaft stalls at the bottom
-            total, stalls, moving = 0.0, 0, False
-            for k in range(max_steps):
-                i0, dB, da = step(tension_sign, "down")
-                if not moving and dB < thr_b:      # still taking up slack at the top
-                    self.coll.relabel(i0, self.coll.mark(), "slack")
+            # 1. take up the slack until the arm moves (part of the down data: the table's
+            #    knee detection finds where the arm starts to follow)
+            i_down = self.coll.mark()
+            d, used, stalls = duty, 0.0, 0
+            while True:
+                end, deg = self.probe(b, T * d, 6000, TAKEUP_MAX_DEG - used, thr_b, "move", "down")
+                used += deg
+                wound += deg
+                if end == "moved":
+                    break
+                if end == "stall":
+                    stalls = stalls + 1 if d >= duty_max else 0
+                    if stalls >= 2:
+                        fail("shaft does not turn even at max duty (arm blocked?)")
+                    d = min(d + 10, duty_max)
                     continue
-                moving = True
-                total += abs(da)
-                stalls = stalls + 1 if abs(da) < thr_a else 0
-                if stalls >= 3 or total > 300:
-                    break
-            self.log(f"down sweep: {k + 1} steps, {total:.0f} deg")
+                if end == "angle":
+                    fail(f"shaft turned {used:.0f} deg in the tension direction without the arm moving: "
+                         "wrong tension direction, cord loose, or the arm was not at the top")
+                fail(f"take-up probe ended: {end}")
+            self.log(f"take-up: {used:.0f} deg until the arm moved")
 
-            # up sweep (release) until the platform stops following -> slack
-            slack, total_up = 0, 0.0
-            for k in range(max_steps):
-                i0, dB, da = step(-tension_sign, "up")
-                total_up += abs(da)
-                if abs(da) > thr_a and dB < thr_b:
-                    slack += 1
-                    self.coll.relabel(i0, self.coll.mark(), "slack")
-                else:
-                    slack = 0
-                if slack >= 2 or total_up > total + 60:
+            # 2. down sweep
+            d, down, stalls, why = duty, 0.0, 0, ""
+            while True:
+                end, deg = self.probe(b, T * d, 20000, DOWN_MAX_DEG - down, thr_b, "still", "down")
+                down += deg
+                wound += deg
+                if deg > 5:
+                    d, stalls = duty, 0                       # progress: back to the base duty
+                if end == "still":
+                    why = "arm stopped (bottom)"
                     break
-            self.log(f"up sweep: {k + 1} steps, {total_up:.0f} deg, slack detected={slack >= 2}")
+                if end == "stall":
+                    if d >= duty_max:
+                        stalls += 1
+                        if stalls >= 2:
+                            why = f"shaft stalled at {d} %"
+                            break
+                    d = min(d + 10, duty_max)
+                    continue
+                if end == "angle":
+                    why = "angle cap"
+                    break
+                fail(f"down probe ended: {end}")
+            # trailing samples with the arm already still (last window + braking): not part of
+            # the table. Data-driven: the arm field within the noise threshold of its end value.
+            self.sleep(0.1)
+            n_end = self.coll.mark()
+            smp, _ = self.coll.snapshot()
+            Bd = np.array([[q[f"{b}p_x"], q[f"{b}p_y"], q[f"{b}p_z"]] for q in smp[i_down:n_end]], float) * kb
+            if len(Bd) > 10:
+                tail = np.linalg.norm(Bd - Bd[-5:].mean(axis=0), axis=1) > thr_b / 2
+                last_moving = int(np.nonzero(tail)[0][-1]) if tail.any() else len(Bd) - 1
+                self.coll.relabel(i_down + last_moving + 1, n_end, "bottom")
+            self.log(f"down sweep: {down:.0f} deg ({why})")
 
-            # re-tension: wind back until the platform moves again
-            for _ in range(20):
-                _, dB, _ = step(tension_sign, None)
-                if dB > thr_b:
-                    break
-            self.log("cord re-tensioned")
+            # 3. release exactly what was wound
+            d, left, stalls = duty, wound, 0
+            while left > 2.0:
+                end, deg = self.probe(b, -T * d, 20000, left, 0.0, "none", "up")
+                left -= deg
+                if deg > 5:
+                    d, stalls = duty, 0
+                if end == "stall":
+                    if d >= duty_max:
+                        stalls += 1
+                        if stalls >= 2:
+                            self.log(f"release stalled with {left:.0f} deg left")
+                            break
+                    d = min(d + 10, duty_max)
+                elif end not in ("angle",):
+                    fail(f"release probe ended: {end}")
+            self.log(f"released {wound - max(left, 0):.0f} of {wound:.0f} deg (back to the start)")
         finally:
+            self.coll.phase = None
             self.restore(prev, b)
 
         samples, labels = self.coll.snapshot()
         ang = np.unwrap(np.radians(shaft_angle_deg(samples, b, kb, shaft_cal, self.scales()[1])))
         theta = np.degrees(ang) * tension_sign            # + = tension
-        mask = np.array([lb in ("down", "up") for lb in labels])
+        mask = np.array([lb == "down" for lb in labels])
         if mask.sum() < 50:
-            raise RuntimeError("not enough sweep samples")
+            raise RuntimeError("not enough down-sweep samples")
         B = np.array([[s[f"{b}p_x"], s[f"{b}p_y"], s[f"{b}p_z"]] for s in samples], float) * kb
-        down = np.array([lb == "down" for lb in labels])
-        res = calib.platform_calibration(theta[mask], B[mask], down[mask])
+        res = calib.platform_calibration(theta[mask], B[mask], np.ones(int(mask.sum()), bool))
         top_unw = res["theta0_deg"] * tension_sign          # theta = sign * unwrapped angle
         res.update({"branch": b, "tension_sign": tension_sign, "duty": duty,
                     "top_angle_deg": float((top_unw + 180.0) % 360.0 - 180.0),
-                    "shaft_angle_source": "calibrated" if shaft_cal else "on-chip (uncalibrated)"})
+                    "shaft_angle_source": "calibrated"})
         return res
 
 

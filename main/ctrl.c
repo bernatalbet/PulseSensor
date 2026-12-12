@@ -27,6 +27,13 @@ static const char *TAG = "ctrl";
 #define CAL_MAGIC       0x50534332u /* "PSC2" (adds force) */
 #define FT_MAX          16          /* force table points */
 #define DEG2RAD         ((float)M_PI / 180.0f)
+#define LIMIT_MM        0.2f        /* hard stop this far beyond the calibrated bottom */
+#define MANUAL_SLACK_MM 1.0f        /* manual jogs may unwind at most this far above the top */
+#define PARK_TOL_MM     0.15f
+#define PR_N            16          /* probe window: 80 ms */
+#define PR_STALL_DEG    1.0f        /* less shaft motion than this per window = stall */
+#define PR_STILL_DEG    3.0f        /* "arm still" needs at least this much shaft motion per window
+                                     * (~0.1 mm of cord: the arm would clearly move) */
 
 typedef struct {
     /* shaft: ellipse + LUT (correction at bin centers phi = -pi + (i + 0.5) * 2pi / N) */
@@ -76,6 +83,14 @@ typedef struct {
     bool applied_valid;
     float f_est, f_target;          /* N */
     bool have_f;
+    float bp[3];                    /* platform (arm) field, mT, latest slot */
+    /* probe */
+    float pr_duty, pr_max_deg, pr_bthr, pr_unw0, pr_deg;
+    float pr_k;                     /* learned arm field change per shaft degree (mT/deg), 0 = unknown */
+    int pr_slots, pr_max_slots, pr_i;
+    probe_until_t pr_until;
+    probe_end_t pr_end;
+    float pr_a[PR_N], pr_b[PR_N][3];
 } br_t;
 
 typedef struct {
@@ -88,7 +103,7 @@ typedef struct {
 
 static cfg_t s_cfg = {
     .kp = 0.6f,          /* duty per mm of error */
-    .dmin = 0.15f,       /* friction breakaway duty */
+    .dmin = 0.30f,       /* friction breakaway duty (rev 1 gearmotors: 25-30 % from rest) */
     .dmax = 0.70f,
     .slew = 0.02f,       /* duty change per 5 ms slot */
     .deadband = 0.03f,   /* mm */
@@ -99,7 +114,7 @@ static cfg_t s_cfg = {
     .pmax = 300.0f,      /* hPa above baseline */
     .relief = 0.40f,
     .retension = 0.30f,
-    .stall_duty = 0.25f,
+    .stall_duty = 0.30f,
     .stall_deg = 0.5f,   /* per 100 ms */
     .stall_ms = 400.0f,
     .kforce = 0.3f,      /* mm/s of target motion per N of error */
@@ -274,10 +289,66 @@ static void estimate(int b, br_t *r, const cal_data_t *c, const sense_sample_t *
             r->have_xs = true;
         }
     }
+    for (int i = 0; i < 3; i++) {
+        r->bp[i] = s->mag[lp][i] * KB;
+    }
     if (c->plat_ok) {
-        float B[3] = {s->mag[lp][0] * KB, s->mag[lp][1] * KB, s->mag[lp][2] * KB};
-        r->x_plat = plat_mm(c, B);
+        r->x_plat = plat_mm(c, r->bp);
         r->have_xp = true;
+    }
+}
+
+/* One slot of a calibration probe: fixed duty, end checks over the last PR_N slots. */
+static void probe_slot(br_t *r, bool mag_ok, action_t *act)
+{
+    probe_end_t end = PROBE_NONE;
+    if (!mag_ok || !r->est_init) {
+        end = PROBE_ABORT;
+    } else {
+        int k = r->pr_i % PR_N;                 /* oldest entry once the window is full */
+        if (r->pr_slots >= PR_N) {
+            float da = fabsf(r->unw - r->pr_a[k]);
+            float d0 = r->bp[0] - r->pr_b[k][0], d1 = r->bp[1] - r->pr_b[k][1], d2 = r->bp[2] - r->pr_b[k][2];
+            float db = sqrtf(d0 * d0 + d1 * d1 + d2 * d2);
+            if (r->pr_until == PROBE_UNTIL_MOVE && db > r->pr_bthr) {
+                end = PROBE_MOVED;
+            } else if (da < PR_STALL_DEG) {
+                end = PROBE_STALL;
+            } else if (r->pr_until == PROBE_UNTIL_STILL && da >= PR_STILL_DEG) {
+                /* Still = the arm moved much less than it does per shaft degree while it follows
+                 * the cord (learned during this sweep), so slow motion is not mistaken for the end. */
+                float expect = r->pr_k * da;     /* arm change if it were following */
+                bool decide = r->pr_k <= 0 || expect >= 2.0f * r->pr_bthr;    /* else too slow to tell */
+                float lim = r->pr_k > 0 ? 0.5f * expect : r->pr_bthr;
+                if (decide && db < lim) {
+                    end = PROBE_STILL;
+                } else if (db > 2.0f * r->pr_bthr) {
+                    float k = db / da;
+                    r->pr_k = r->pr_k > 0 ? r->pr_k + 0.05f * (k - r->pr_k) : k;
+                }
+            }
+        }
+        r->pr_a[k] = r->unw;
+        memcpy(r->pr_b[k], r->bp, sizeof(r->bp));
+        r->pr_i++;
+        r->pr_slots++;
+        r->pr_deg = fabsf(r->unw - r->pr_unw0);
+        if (!end && r->pr_deg >= r->pr_max_deg) {
+            end = PROBE_ANGLE;
+        }
+        if (!end && r->pr_slots >= r->pr_max_slots) {
+            end = PROBE_TIMEOUT;
+        }
+    }
+    act->act = true;
+    if (end) {
+        r->pr_end = end;
+        r->mode = CTRL_IDLE;
+        r->u = 0;
+        act->brake = true;
+    } else {
+        act->brake = false;
+        act->duty = r->pr_duty;
     }
 }
 
@@ -301,6 +372,11 @@ static void control(int b, br_t *r, const cal_data_t *c, bool mag_ok, action_t *
     const bool cal_ok = c->shaft_ok && c->plat_ok && r->have_xs && r->have_xp;
     float u = 0;
     act->act = false;
+
+    if (r->mode == CTRL_PROBE) {                /* calibration: own end checks, no guards */
+        probe_slot(r, mag_ok, act);
+        return;
+    }
 
     if (r->mode == CTRL_FORCE && !r->have_f) {
         r->fault |= CF_NOCAL;
@@ -352,6 +428,7 @@ static void control(int b, br_t *r, const cal_data_t *c, bool mag_ok, action_t *
     }
 
     switch (r->mode) {
+    case CTRL_PROBE:                            /* handled above */
     case CTRL_IDLE:
         r->u = 0;
         if (r->brake_req) {
@@ -406,8 +483,9 @@ static void control(int b, br_t *r, const cal_data_t *c, bool mag_ok, action_t *
     }
     }
 
-    /* soft stroke limit */
-    if (u > 0 && r->x_shaft > c->travel_mm + 0.2f) {
+    /* stroke limits: the gearbox is strong enough to keep winding (and stretching the
+     * cord) after the platform has reached its bottom, so check both positions */
+    if (u > 0 && (r->x_shaft > c->travel_mm + LIMIT_MM || r->x_plat > c->travel_mm + LIMIT_MM)) {
         u = 0;
         r->fault |= CF_RANGE;
     }
@@ -440,8 +518,38 @@ static void control(int b, br_t *r, const cal_data_t *c, bool mag_ok, action_t *
     act->duty = (float)c->sign * r->u;
 }
 
+/* Manual drive (motor command, branch IDLE): with a platform calibration and the guard
+ * on, the same stroke limits apply. Returns true if the motor must be braked. */
+static bool manual_guard(br_t *r, const cal_data_t *c, float duty)
+{
+    if (!s_guard || !c->shaft_ok || !c->plat_ok || !r->have_xs || !r->have_xp) {
+        return false;
+    }
+    if (duty * (float)c->sign > 0) {                    /* tension */
+        if (r->x_shaft > c->travel_mm + LIMIT_MM || r->x_plat > c->travel_mm + LIMIT_MM) {
+            r->fault |= CF_RANGE;
+            return true;
+        }
+        if (r->x_shaft - r->x_plat > s_cfg.brk) {
+            r->fault |= CF_BREAKAWAY;
+            return true;
+        }
+    } else if (r->x_shaft < -MANUAL_SLACK_MM) {         /* release: no loose cord to tangle */
+        r->fault |= CF_RANGE;
+        return true;
+    }
+    return false;
+}
+
 void ctrl_on_slot(sense_sample_t *s)
 {
+    /* Sampling (re)started: the shaft may have moved meanwhile, so re-derive the turn
+     * from the absolute angle (the stroke is shorter than one turn). */
+    static int64_t s_prev_us;
+    int64_t now = esp_timer_get_time();
+    bool resync = now - s_prev_us > 4 * SENSE_SLOT_US;
+    s_prev_us = now;
+
     for (int b = 0; b < NUM_BRANCHES; b++) {
         br_t *r = &s_br[b];
         const cal_data_t *c = &s_cal[b];
@@ -450,6 +558,9 @@ void ctrl_on_slot(sense_sample_t *s)
         action_t act = {0};
 
         portENTER_CRITICAL(&s_mux);
+        if (resync) {
+            r->est_init = false;
+        }
         estimate(b, r, c, s, mag_ok);
         estimate_force(r, c);
         control(b, r, c, mag_ok, &act);
@@ -474,7 +585,16 @@ void ctrl_on_slot(sense_sample_t *s)
             }
         }
         float md = 0;
-        motor_get_state(b, &md);
+        if (motor_get_state(b, &md) == MOTOR_DRIVE && !act.act) {
+            portENTER_CRITICAL(&s_mux);
+            bool stop = r->mode == CTRL_IDLE && manual_guard(r, c, md);
+            s->fault[b] = r->fault;
+            portEXIT_CRITICAL(&s_mux);
+            if (stop) {
+                motor_brake(b);
+                md = 0;
+            }
+        }
         s->duty[b] = (int8_t)lroundf(md * 100.0f);
     }
 }
@@ -535,10 +655,57 @@ void ctrl_clear(int b)
     }
 }
 
+esp_err_t ctrl_probe(int b, float duty, uint32_t max_ms, float max_deg, float b_thr_mT, probe_until_t until)
+{
+    if (b < 0 || b >= NUM_BRANCHES || isnan(duty) || fabsf(duty) > MOTOR_MAX_DUTY || max_deg <= 0 ||
+        b_thr_mT < 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_cal[b].shaft_ok) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!sense_running()) {
+        return ESP_ERR_NOT_FINISHED;
+    }
+    esp_err_t err = ESP_OK;
+    portENTER_CRITICAL(&s_mux);
+    br_t *r = &s_br[b];
+    if (!r->est_init) {
+        err = ESP_ERR_NOT_FINISHED;
+    } else {
+        r->pr_duty = duty;
+        r->pr_max_deg = max_deg;
+        r->pr_bthr = b_thr_mT;
+        r->pr_until = until;
+        r->pr_max_slots = (int)(max_ms * 1000u / SENSE_SLOT_US);
+        r->pr_unw0 = r->unw;
+        r->pr_deg = 0;
+        r->pr_slots = 0;
+        r->pr_i = 0;
+        r->pr_end = PROBE_NONE;
+        if (until == PROBE_UNTIL_MOVE) {
+            r->pr_k = 0;                        /* a new sweep starts with a take-up */
+        }
+        r->mode = CTRL_PROBE;
+        r->applied_valid = false;
+    }
+    portEXIT_CRITICAL(&s_mux);
+    return err;
+}
+
+const char *ctrl_probe_end_name(probe_end_t e)
+{
+    static const char *n[] = {"none", "still", "moved", "stall", "angle", "timeout", "abort"};
+    return (unsigned)e < 7 ? n[e] : "?";
+}
+
 void ctrl_release_branch(int b)
 {
     if (b >= 0 && b < NUM_BRANCHES) {
         portENTER_CRITICAL(&s_mux);
+        if (s_br[b].mode == CTRL_PROBE) {
+            s_br[b].pr_end = PROBE_ABORT;
+        }
         s_br[b].mode = CTRL_IDLE;
         s_br[b].u = 0;
         s_br[b].applied_valid = false;
@@ -551,6 +718,50 @@ void ctrl_all_idle(void)
     for (int b = 0; b < NUM_BRANCHES; b++) {
         ctrl_release_branch(b);
     }
+}
+
+void ctrl_stop_all(void)
+{
+    ctrl_all_idle();
+    for (int b = 0; b < NUM_BRANCHES; b++) {
+        motor_brake(b);                     /* ESP_ERR_INVALID_STATE with the rail off: fine */
+    }
+}
+
+bool ctrl_manual_needs_sampling(int b)
+{
+    return b >= 0 && b < NUM_BRANCHES && s_guard && s_cal[b].shaft_ok && s_cal[b].plat_ok;
+}
+
+uint8_t ctrl_park_begin(void)
+{
+    uint8_t mask = 0;
+    for (int b = 0; b < NUM_BRANCHES; b++) {
+        if (s_cal[b].shaft_ok && s_cal[b].plat_ok) {
+            portENTER_CRITICAL(&s_mux);
+            s_br[b].fault &= (uint8_t)~(CF_STALL | CF_RANGE | CF_SLACK);
+            portEXIT_CRITICAL(&s_mux);
+            if (ctrl_pos(b, 0.0f) == ESP_OK) {
+                mask |= (uint8_t)(1u << b);
+            }
+        }
+    }
+    return mask;
+}
+
+uint8_t ctrl_park_pending(uint8_t mask)
+{
+    uint8_t left = 0;
+    portENTER_CRITICAL(&s_mux);
+    for (int b = 0; b < NUM_BRANCHES; b++) {
+        const br_t *r = &s_br[b];
+        if ((mask & (1u << b)) && r->mode != CTRL_IDLE &&
+            !(r->have_xs && fabsf(r->x_shaft) < PARK_TOL_MM)) {
+            left |= (uint8_t)(1u << b);
+        }
+    }
+    portEXIT_CRITICAL(&s_mux);
+    return left;
 }
 
 void ctrl_link_lost(void)
@@ -606,14 +817,16 @@ void ctrl_get_status(int b, ctrl_status_t *st)
     st->have_f = r->have_f;
     st->f_est = r->f_est;
     st->f_target = r->f_target;
+    st->probe_end = r->mode == CTRL_PROBE ? PROBE_NONE : r->pr_end;
+    st->probe_deg = r->pr_deg;
     portEXIT_CRITICAL(&s_mux);
     motor_get_state(b, &st->duty);
 }
 
 const char *ctrl_mode_name(ctrl_mode_t m)
 {
-    static const char *n[] = {"idle", "pos", "press", "retension", "relief", "force"};
-    return (unsigned)m < 6 ? n[m] : "?";
+    static const char *n[] = {"idle", "pos", "press", "retension", "relief", "force", "probe"};
+    return (unsigned)m < 7 ? n[m] : "?";
 }
 
 esp_err_t ctrl_param_set(const char *name, float v)

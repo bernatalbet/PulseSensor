@@ -4,7 +4,8 @@
 
 /* Full, ordered sequences for the switched sensor/motor rail. */
 void sys_rail_on(void);
-void sys_rail_off(void);
+void sys_rail_off(void);            /* parks the arms first */
+void sys_park(void);                /* arms to the top on calibrated branches, then brake (blocks <= 8 s) */
 
 /* Supervisor: battery (1 s), LED table, automatic deep sleep. */
 void sys_start(void);

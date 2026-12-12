@@ -24,6 +24,7 @@ bool motor_is_enabled(void) { return true; }
 motor_state_t motor_get_state(int m, float *d) { if (d) *d = g_duty[m]; return g_brake[m] ? MOTOR_BRAKE : MOTOR_DRIVE; }
 float lps28_lsb_per_hpa(void) { return 2048.0f; }
 void sense_set_slot_cb(sense_slot_cb_t cb) { (void)cb; }
+bool sense_running(void) { return true; }
 
 /* ---------------------------------------------------------------- plant */
 #define TS      (-1)        /* duty sign that winds the cord (as in the simulation) */

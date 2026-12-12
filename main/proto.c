@@ -313,6 +313,14 @@ static void cmd_motor(proto_io_t *io, int argc, char **argv)
     if (strcasecmp(argv[2], "coast") && !need_rail(io)) {
         return;
     }
+    if (strcasecmp(argv[2], "coast") && strcasecmp(argv[2], "brake") && !sense_running()) {
+        for (int m = first; m <= last; m++) {
+            if (ctrl_manual_needs_sampling(m)) {
+                ERR("guard", "calibrated branch: stroke limits need sampling (stream on) or 'ctrl guard off'");
+                return;
+            }
+        }
+    }
     esp_err_t err = ESP_OK;
     long duty, ms = 200;
     for (int m = first; m <= last && err == ESP_OK; m++) {
@@ -488,6 +496,7 @@ static void cmd_stream(proto_io_t *io, int argc, char **argv)
 {
     if (argc >= 2 && !strcasecmp(argv[1], "off")) {
         stream_stop();
+        ctrl_stop_all();            /* no sampling = no control loop: nothing may keep driving */
         sense_stop();
         OK("stream=0\n");
         return;
@@ -525,9 +534,50 @@ static bool get_sample(proto_io_t *io, sense_sample_t *s)
     return true;
 }
 
+/* press | press zero [common|show|clear] */
 static void cmd_press(proto_io_t *io, int argc, char **argv)
 {
     static sense_sample_t s;
+    if (argc >= 2 && !strcasecmp(argv[1], "zero")) {
+        float z[PBUS_NUM_LANES];
+        char rep[64];
+        esp_err_t e;
+        if (argc >= 3 && !strcasecmp(argv[2], "show")) {
+            bool ok = sense_zero_get(z);
+            for (int l = 0; l < PBUS_NUM_LANES; l++) {
+                proto_printf(io, "%s %9.3f hPa\n", pbus_lane_name(l), z[l]);
+            }
+            OK("zero=%d\n", ok);
+            return;
+        }
+        if (argc >= 3 && !strcasecmp(argv[2], "clear")) {
+            e = sense_zero_clear();
+            if (e != ESP_OK) {
+                ERR("nvs", esp_err_to_name(e));
+            } else {
+                OK("zero=0\n");
+            }
+            return;
+        }
+        if (argc >= 3 && strcasecmp(argv[2], "common")) {
+            ERR("arg", "press zero [common|show|clear]");
+            return;
+        }
+        if (!need_rail(io)) {
+            return;
+        }
+        e = sense_zero_capture(1.0f, argc >= 3, rep, sizeof(rep));
+        if (e != ESP_OK) {
+            ERR("zero", rep[0] ? rep : esp_err_to_name(e));
+            return;
+        }
+        sense_zero_get(z);
+        for (int l = 0; l < PBUS_NUM_LANES; l++) {
+            proto_printf(io, "%s %9.3f hPa\n", pbus_lane_name(l), z[l]);
+        }
+        OK("zero=1 %s\n", rep);
+        return;
+    }
     if (!get_sample(io, &s)) {
         return;
     }
@@ -540,7 +590,8 @@ static void cmd_press(proto_io_t *io, int argc, char **argv)
                          (s.p_stale & (1u << l)) ? " stale" : "");
         }
     }
-    OK("nack=0x%03x stale=0x%03x\n", s.p_nack, s.p_stale);
+    float z[PBUS_NUM_LANES];
+    OK("nack=0x%03x stale=0x%03x zero=%d\n", s.p_nack, s.p_stale, sense_zero_get(z));
 }
 
 static void cmd_mag(proto_io_t *io, int argc, char **argv)
@@ -608,6 +659,7 @@ static void cmd_sense(proto_io_t *io, int argc, char **argv)
     }
     if (argc >= 2 && board_rail_is_on()) {
         bool was = sense_running();
+        ctrl_stop_all();            /* the control loop pauses with the sampling */
         sense_stop();
         esp_err_t err = sense_configure(b, sizeof(b));
         if (was) {
@@ -645,11 +697,11 @@ static void print_ctrl(proto_io_t *io, int b)
     char f[80];
     ctrl_get_status(b, &st);
     proto_printf(io, "%c mode=%s fault=%s cal=%d%d%d xs=%s%.3f xp=%s%.3f target=%.3f travel=%.2f "
-                     "p_dc=%.2f p_target=%.1f p0=%.2f force=%s%.2f f_target=%.2f duty=%.0f\n",
+                     "p_dc=%.2f p_target=%.1f p0=%.2f force=%s%.2f f_target=%.2f duty=%.0f probe=%s probe_deg=%.1f\n",
                  'A' + b, ctrl_mode_name(st.mode), fault_str(st.fault, f, sizeof(f)), st.cal_shaft, st.cal_plat,
                  st.cal_force, st.have_xs ? "" : "~", st.x_shaft, st.have_xp ? "" : "~", st.x_plat, st.x_target,
                  st.travel_mm, st.p_dc, st.p_target, st.p0_ok ? st.p0 : 0.0f, st.have_f ? "" : "~", st.f_est,
-                 st.f_target, st.duty * 100);
+                 st.f_target, st.duty * 100, ctrl_probe_end_name(st.probe_end), st.probe_deg);
 }
 
 static const char *ctrl_err(esp_err_t e)
@@ -674,6 +726,17 @@ static void cmd_ctrl(proto_io_t *io, int argc, char **argv)
             print_ctrl(io, i);
         }
         OK("guard=%d wdt_ms=%lu sensing=%d\n", ctrl_guard_enabled(), (unsigned long)ctrl_get_wdt(), sense_running());
+        return;
+    }
+    if (!strcasecmp(argv[1], "park")) {
+        if (!need_rail(io)) {
+            return;
+        }
+        sys_park();
+        for (int i = 0; i < NUM_BRANCHES; i++) {
+            print_ctrl(io, i);
+        }
+        OK("\n");
         return;
     }
     if (!strcasecmp(argv[1], "zero")) {
@@ -713,7 +776,33 @@ static void cmd_ctrl(proto_io_t *io, int argc, char **argv)
     }
     int br = parse_branch(argv[1]);
     if (br < 0 || argc < 3) {
-        ERR("arg", "ctrl <A|B|C|all> idle|pos <mm>|press <hPa>|force <N>|clear");
+        ERR("arg", "ctrl <A|B|C|all> idle|pos <mm>|press <hPa>|force <N>|clear|probe ..");
+        return;
+    }
+    /* ctrl <b> probe <duty%> <max_ms> <max_deg> <b_thr_mT> [still|move|none] */
+    if (!strcasecmp(argv[2], "probe")) {
+        long duty, ms;
+        if (br >= NUM_BRANCHES || argc < 7 || !parse_int(argv[3], &duty) || duty < -95 || duty > 95 ||
+            !parse_int(argv[4], &ms) || ms < 50 || ms > 60000) {
+            ERR("arg", "ctrl <A|B|C> probe <duty% -95..95> <max_ms 50..60000> <max_deg> <b_thr_mT> [still|move|none]");
+            return;
+        }
+        probe_until_t u = PROBE_UNTIL_STILL;
+        if (argc >= 8) {
+            u = !strcasecmp(argv[7], "move") ? PROBE_UNTIL_MOVE : !strcasecmp(argv[7], "none") ? PROBE_UNTIL_NONE
+                                                                                            : PROBE_UNTIL_STILL;
+        }
+        if (!board_rail_is_on()) {
+            ERR("rail", "sensor rail is off (use: rail on)");
+            return;
+        }
+        esp_err_t pe = ctrl_probe(br, duty / 100.0f, (uint32_t)ms, strtof(argv[5], NULL), strtof(argv[6], NULL), u);
+        if (pe != ESP_OK) {
+            ERR("ctrl", pe == ESP_ERR_INVALID_STATE ? "no shaft calibration"
+                        : pe == ESP_ERR_NOT_FINISHED ? "sampling must be running (stream on)" : esp_err_to_name(pe));
+            return;
+        }
+        OK("probe=1\n");
         return;
     }
     int first = br == NUM_BRANCHES ? 0 : br, last = br == NUM_BRANCHES ? NUM_BRANCHES - 1 : br;
@@ -840,11 +929,11 @@ static const cmd_t s_cmds[] = {
     {"id",     cmd_id,     "check IDs of all 9 LPS28DFW, 6 TMAG5273, IMU"},
     {"i2c",    cmd_i2c,    "r|w <lanes> <addr> <reg> <len|bytes..> | freq [hz] | recover"},
     {"stream", cmd_stream, "on [div] | off  raw sample stream (rail turns on)"},
-    {"press",  cmd_press,  "read 9 pressures (hPa)"},
+    {"press",  cmd_press,  "[zero [common|show|clear]] read 9 pressures (hPa, minus the stored zero)"},
     {"mag",    cmd_mag,    "read 6 magnetic sensors (mT, angle)"},
     {"imu",    cmd_imu,    "read accelerometer / gyro"},
     {"sense",  cmd_sense,  "[stats [reset] | press <fs> <avg> | plane <shaft|plat> <off|xy|yz|xz> | magavg <n> | apply]"},
-    {"ctrl",   cmd_ctrl,   "[<A|B|C|all> idle|pos <mm>|press <hPa>|force <N>|clear] | zero | guard on|off | wdt <ms> | set <p> <v>"},
+    {"ctrl",   cmd_ctrl,   "[<A|B|C|all> idle|pos <mm>|press <hPa>|force <N>|clear] | park | zero | guard on|off | wdt <ms> | set <p> <v>"},
     {"cal",    cmd_cal,    "<A|B|C> show|clear|shaft ..|lut ..|plat ..|tab ..|force ..|fp ..|fs ..|commit (calibration upload)"},
     {"ping",   cmd_ping,   "host keep-alive (control watchdog)"},
     {"motor",  cmd_motor,  "[<A|B|C|all> coast|brake|<duty%> [ms]] (jog auto-brakes)"},

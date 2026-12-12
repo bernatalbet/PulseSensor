@@ -97,7 +97,16 @@ class Device:
         if not port:
             raise RuntimeError("no ESP32-S3 USB port found (VID 0x303A); pass --port")
         self.port = port
-        self.ser = TcpTransport(port) if is_network(port) else serial.Serial(port, baud, timeout=0.05)
+        if is_network(port):
+            self.ser = TcpTransport(port)
+        else:
+            # DTR/RTS low before opening: on the USB-Serial-JTAG they drive EN/IO0,
+            # and the default (asserted) lines can reset the S3 or strap it into download mode.
+            self.ser = serial.Serial(None, baud, timeout=0.05)
+            self.ser.port = port
+            self.ser.dtr = False
+            self.ser.rts = False
+            self.ser.open()
         self._rx: Queue[str] = Queue()
         self._cmd_lock = threading.Lock()
         self._stop = False
@@ -105,6 +114,8 @@ class Device:
         self.on_sample = None       # callback(Sample) for $D lines
         self.header: list[str] = []
         self.scale: dict[str, float] = {}
+        self.zero: dict[str, float] = {}   # pressure zero (hPa per lane) the firmware subtracts
+        self.zero_set = False
         self._t = threading.Thread(target=self._reader, daemon=True)
         self._t.start()
         self.command("echo off", timeout=1.0, check=False)
@@ -145,6 +156,11 @@ class Device:
                 if line.startswith("#SCALE "):
                     self.scale = {k: float(v) for k, v in
                                   (t.split("=", 1) for t in line[7:].split() if "=" in t)}
+                    continue
+                if line.startswith("#ZERO "):
+                    kv = dict(t.split("=", 1) for t in line[6:].split() if "=" in t)
+                    self.zero_set = kv.pop("set", "0") == "1"
+                    self.zero = {k: float(v) for k, v in kv.items()}
                     continue
                 if line.startswith("#EVT") or _LOG_RE.match(line):
                     if self.on_async:

@@ -42,6 +42,8 @@ def main():
         with open(args.csv.rsplit(".", 1)[0] + ".scale.txt", "w") as sf:
             time.sleep(0.2)
             sf.write(" ".join(f"{k}={v:g}" for k, v in dev.scale.items()) + "\n")
+            sf.write(f"pressure_zero_set={int(dev.zero_set)} "
+                     + " ".join(f"zero_{k}={v:.3f}" for k, v in dev.zero.items()) + "\n")
         t0 = time.monotonic()
         try:
             while not args.seconds or time.monotonic() - t0 < args.seconds:

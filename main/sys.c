@@ -86,9 +86,52 @@ void sys_rail_on(void)
     rail_unlock();
 }
 
+#define PARK_TIMEOUT_MS     8000
+
+/* Arms to the top (lowest cord tension) on every fully calibrated branch, so the
+ * device never powers down with an arm pressing. Needs the rail; runs the sampling
+ * (and so the control loop) itself if it is not running. Caller holds the rail lock. */
+static void park_locked(void)
+{
+    if (!board_rail_is_on()) {
+        return;
+    }
+    bool started = false;
+    if (!sense_running()) {
+        if (sense_start() != ESP_OK) {
+            return;
+        }
+        started = true;
+    }
+    uint8_t mask = ctrl_park_begin();
+    if (mask) {
+        ESP_LOGI(TAG, "parking arms (branches 0x%x)", mask);
+        int64_t t0 = esp_timer_get_time();
+        uint8_t left;
+        while ((left = ctrl_park_pending(mask)) && esp_timer_get_time() - t0 < PARK_TIMEOUT_MS * 1000LL) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        if (left) {
+            ESP_LOGW(TAG, "park: branches 0x%x did not reach the top", left);
+        }
+    }
+    ctrl_stop_all();
+    if (started) {
+        sense_stop();
+    }
+}
+
+void sys_park(void)
+{
+    rail_lock();
+    park_locked();
+    rail_unlock();
+}
+
 void sys_rail_off(void)
 {
     rail_lock();
+    park_locked();                  /* never leave an arm down */
     stream_stop();
     ctrl_all_idle();
     sense_stop();                   /* no bus traffic once the rail drops */
