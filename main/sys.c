@@ -257,9 +257,12 @@ static void sys_task(void *arg)
         if (usb && !usb_prev) {
             ESP_LOGI(TAG, "USB present: sensor rail on");
             sys_rail_on();
-        } else if (!usb && usb_prev && !sys_host_connected() && !stream_active()) {
-            ESP_LOGI(TAG, "USB removed: sensor rail off");
-            sys_rail_off();
+        } else if (!usb && usb_prev) {
+            console_usb_unplugged();        /* a stream to nobody would keep the device awake */
+            if (!link_wifi_client_connected() && !stream_active()) {
+                ESP_LOGI(TAG, "USB removed: sensor rail off");
+                sys_rail_off();
+            }
         }
         usb_prev = usb;
         if (usb || sys_host_connected() || stream_active()) {

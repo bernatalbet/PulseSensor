@@ -32,7 +32,7 @@ components/
 main/            app_main, sys (power/LEDs/sleep), sense (200 Hz sampling), ctrl (control +
                  safety + calibration), stream, proto (commands), console_usb, link_wifi, flip
 Tools/           Python host tools (pip install -r Tools/requirements.txt)
-                 ps_gui.py = control panel: live plots, motors, calibration
+                 ps_gui.py = control panel: live plots, motors, calibration, WiFi setup
                  tests/ = calibration math + simulated-device tests
 ```
 

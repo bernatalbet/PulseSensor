@@ -10,6 +10,7 @@ import csv
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -19,8 +20,9 @@ import numpy as np
 import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
-from pulsesensor import Device, calib, calrun
+from pulsesensor import Device, Reply, calib, calrun
 from pulsesensor.link import DEFAULT_HOST, ESPRESSIF_VID
+from wifi_panel import WifiPanel
 
 import serial.tools.list_ports
 
@@ -28,6 +30,7 @@ LANES = [f"{b}{i}" for b in "ABC" for i in (1, 2, 3)]
 MODES = {0: "idle", 1: "pos", 2: "press", 3: "RETENSION", 4: "RELIEF", 5: "force", 6: "probe"}
 FAULTS = ["slack", "breakaway", "stall", "overpress", "nocal", "sensor", "range", "wdt"]
 BRANCHES = "ABC"
+LOST_S = 6.0            # WiFi: no data for this long = connection lost
 PEN = ["#e6550d", "#3182bd", "#31a354"]
 pg.setConfigOptions(antialias=False)   # antialiased wide lines are Qt's slowest path
 
@@ -45,6 +48,8 @@ class Bridge(QtCore.QObject):
     reply = QtCore.Signal(object, object, str, bool)    # callback, Reply | Exception, cmd, quiet
     cal_log = QtCore.Signal(str)
     cal_done = QtCore.Signal(str, object, str)          # kind, result | None, saved path
+    opened = QtCore.Signal(object)                      # Device | Exception
+    lost = QtCore.Signal(object, str)                   # device, reason
     ask = QtCore.Signal(str)                            # worker asks the user for a scale reading
 
 
@@ -89,12 +94,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.bridge.cal_log.connect(lambda t: self.cal_log.appendPlainText(t))
         self.bridge.cal_done.connect(self._cal_finished)
         self.bridge.ask.connect(self._ask_force)
+        self.bridge.opened.connect(self._opened)
+        self.bridge.lost.connect(self._on_lost)
+        self.connecting = False
         self.answers: queue.Queue = queue.Queue()
         self.coll = calrun.Collector()
         self.cal_stop = threading.Event()
         self.cal_thread = None
         self._alloc(10.0)
+        self.dev_widgets: list = []     # only usable with a device connected
         self._build_ui()
+        self._enable_device_ui(False)
 
         self.plot_timer = QtCore.QTimer(self, timeout=self._update_plots)
         self.plot_timer.start(50)
@@ -109,6 +119,12 @@ class MainWindow(QtWidgets.QMainWindow):
             + [f"{b}_{k}" for b in BRANCHES for k in ("xs", "xp", "duty", "pm", "f")]
         self.ctrl_state = {b: (0, 0) for b in BRANCHES}           # latest (mode, fault)
         self.buf = {k: deque(maxlen=n) for k in keys}
+
+    def _set_window(self, seconds: float):
+        old = self.buf
+        self._alloc(seconds)
+        for k, d in old.items():
+            self.buf[k].extend(d)           # keep what is already plotted
 
     def _ingest(self, s):
         sc = self.dev.scale if self.dev else {}
@@ -147,6 +163,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.flagged += 1
             self.last_flags = s.flags
         if self.rec_writer:
+            if not self.rec_header:         # now the scale and the columns are known
+                self.rec_header = True
+                self._write_rec_header()
             self.rec_writer.writerow(s.values())
 
     # ------------------------------------------------------------------ UI
@@ -155,22 +174,27 @@ class MainWindow(QtWidgets.QMainWindow):
         tb = self.addToolBar("main")
         tb.setMovable(False)
         self.port_cb = QtWidgets.QComboBox(minimumWidth=230, editable=True)
-        self.port_cb.setToolTip("COM port, or tcp://host:3333 for WiFi (wifi set <ssid> <pass> first)")
+        self.port_cb.setToolTip("COM port (USB), or tcp://pulsesensor.local:3333 for WiFi (set it up over USB with the WiFi button)")
         tb.addWidget(self.port_cb)
         tb.addAction("↻", self._refresh_ports)
         self.btn_conn = QtWidgets.QPushButton("Connect", clicked=self._toggle_connect)
         tb.addWidget(self.btn_conn)
+        self.wifi = WifiPanel(self)
+        self.wifi.use_wifi.connect(self._switch_to_wifi)
+        tb.addWidget(QtWidgets.QPushButton("WiFi...", clicked=lambda: (self.wifi.show(), self.wifi.raise_())))
         tb.addSeparator()
         self.btn_rail = QtWidgets.QPushButton("Rail ON", checkable=True, toggled=self._toggle_rail)
-        tb.addWidget(self.btn_rail)
+        tb.addWidget(self._needs_dev(self.btn_rail))
         self.btn_stream = QtWidgets.QPushButton("Start stream", checkable=True, toggled=self._toggle_stream)
-        tb.addWidget(self.btn_stream)
-        tb.addWidget(QtWidgets.QLabel("  200 Hz fixed   Window "))
+        tb.addWidget(self._needs_dev(self.btn_stream))
+        tb.addWidget(QtWidgets.QLabel("  200 Hz fixed   Plot time span "))
         self.win_sb = QtWidgets.QDoubleSpinBox(minimum=2, maximum=120, value=10, suffix=" s")
-        self.win_sb.valueChanged.connect(lambda v: self._alloc(v))
+        self.win_sb.setToolTip("Seconds shown in the live plots. It does not affect the recording.")
+        self.win_sb.valueChanged.connect(self._set_window)
         tb.addWidget(self.win_sb)
         self.chk_rec = QtWidgets.QCheckBox("Record CSV", toggled=self._toggle_record)
-        tb.addWidget(self.chk_rec)
+        self.chk_rec.setToolTip("Save every received sample (all columns, raw units, 200 Hz) while checked")
+        tb.addWidget(self._needs_dev(self.chk_rec))
         self._refresh_ports()
 
         self.lbl_status = QtWidgets.QLabel("disconnected")
@@ -179,7 +203,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.statusBar().addPermanentWidget(self.lbl_flags)
 
         # --- left: controls
-        ctl = QtWidgets.QWidget()
+        ctl = self._needs_dev(QtWidgets.QWidget())
         cl = QtWidgets.QVBoxLayout(ctl)
         cl.addWidget(self._ctrl_box())
         cl.addWidget(self._sensor_box())
@@ -194,9 +218,17 @@ class MainWindow(QtWidgets.QMainWindow):
         dock.setFeatures(QtWidgets.QDockWidget.DockWidgetFeature.NoDockWidgetFeatures)
         self.addDockWidget(QtCore.Qt.DockWidgetArea.LeftDockWidgetArea, dock)
 
+        # --- top: why most of the window is disabled
+        self.lbl_hint = QtWidgets.QLabel("Not connected: choose the port above and press Connect.")
+        self.lbl_hint.setStyleSheet("font-weight: bold; color: #e6820d; padding: 4px;")
         # --- center: tabs
         self.tabs = QtWidgets.QTabWidget()
-        self.setCentralWidget(self.tabs)
+        center = QtWidgets.QWidget()
+        cv = QtWidgets.QVBoxLayout(center)
+        cv.setContentsMargins(0, 0, 0, 0)
+        cv.addWidget(self.lbl_hint)
+        cv.addWidget(self.tabs, 1)
+        self.setCentralWidget(center)
         self.tabs.addTab(self._pressure_tab(), "Pressure")
         self.tabs.addTab(self._matrix_tab(), "Pulse matrix")
         self.tabs.addTab(self._mag_tab(), "Magnetic")
@@ -369,6 +401,8 @@ class MainWindow(QtWidgets.QMainWindow):
         row.addWidget(QtWidgets.QPushButton(
             "Clear zero", clicked=lambda: self.cmd("press zero clear", cb=lambda r: self.cmd(
                 "press zero show", cb=self._zero_reply))))
+        for i in range(row.count()):
+            self._needs_dev(row.itemAt(i).widget())
         v.addLayout(row)
         self.lbl_zero = QtWidgets.QLabel("zero: (not read yet)")
         self.lbl_zero.setWordWrap(True)
@@ -440,7 +474,7 @@ class MainWindow(QtWidgets.QMainWindow):
         v.addWidget(self.log)
         self.inp = QtWidgets.QLineEdit(placeholderText="command (help)")
         self.inp.returnPressed.connect(self._console_send)
-        v.addWidget(self.inp)
+        v.addWidget(self._needs_dev(self.inp))
         return w
 
     # ------------------------------------------------------------------ commands
@@ -452,7 +486,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.statusBar().showMessage("not connected", 2000)
             return
         if not quiet:
-            self._log_line(f"> {line}")
+            self._log_line(f"> {hide_password(line)}")
         dev = self.dev
 
         def run():
@@ -465,13 +499,19 @@ class MainWindow(QtWidgets.QMainWindow):
         threading.Thread(target=run, daemon=True).start()
 
     def _on_reply(self, cb, r, line, quiet):
+        line = hide_password(line)
         if isinstance(r, _AsyncLine):
             self._log_line("  # " + r.status)
             return
         if isinstance(r, Exception):
-            self._log_line(f"! {line}: {r}")
+            if self.dev:
+                self._log_line(f"! {line}: {r}")
+            if cb:
+                cb(Reply(False, str(r)))
             return
-        if not quiet or not r.ok:
+        if not self.dev and not r.ok:
+            pass                                # left over from a closed connection
+        elif not quiet or not (r.ok or r.status.startswith("connection lost")):
             for ln in r.lines:
                 self._log_line("  " + ln)
             self._log_line(("OK " if r.ok else "ERR ") + r.status)
@@ -502,32 +542,120 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.dev:
             self._disconnect()
             return
+        if self.connecting:
+            return
         txt = self.port_cb.currentText().strip()
         idx = self.port_cb.findText(txt)
         port = self.port_cb.itemData(idx) if idx >= 0 and self.port_cb.itemData(idx) else txt.split(" ")[0]
-        try:
-            self.dev = Device(port)
-        except Exception as e:      # noqa: BLE001
-            QtWidgets.QMessageBox.warning(self, "Connect", str(e))
-            self.dev = None
+        self._connect(port)
+
+    def _needs_dev(self, w):
+        self.dev_widgets.append(w)
+        return w
+
+    def _enable_device_ui(self, on: bool):
+        for w in self.dev_widgets:
+            w.setEnabled(on)
+        self._cal_busy(bool(self.cal_thread and self.cal_thread.is_alive()))
+        self.lbl_hint.setVisible(not on)
+
+    @staticmethod
+    def _show_toggle(btn, on: bool, text: str):
+        """Update a toggle button without sending its command."""
+        btn.blockSignals(True)
+        btn.setChecked(on)
+        btn.setText(text)
+        btn.blockSignals(False)
+
+    def _connect(self, port):
+        """In a thread: over WiFi the name lookup and connection can take several seconds."""
+        self.connecting = True
+        self.btn_conn.setEnabled(False)
+        self.btn_conn.setText("Connecting...")
+        self.lbl_status.setText(f"connecting to {port}...")
+
+        def run():
+            try:
+                r = Device(port)
+            except Exception as e:      # noqa: BLE001 - shown to the user
+                r = e
+            self.bridge.opened.emit(r)
+        threading.Thread(target=run, daemon=True).start()
+
+    def _opened(self, dev):
+        self.connecting = False
+        self.btn_conn.setEnabled(True)
+        if isinstance(dev, Exception):
+            self.btn_conn.setText("Connect")
+            self.lbl_status.setText("disconnected")
+            QtWidgets.QMessageBox.warning(self, "Connect", str(dev))
             return
+        self.dev = dev
+        self.dev.on_lost = lambda why: self.bridge.lost.emit(dev, why)
+        if dev.lost:                    # broke before the callback was set
+            self.bridge.lost.emit(dev, dev.lost)
         self.dev.on_sample = lambda s: (self.pending.append(s), self.coll(s))
         self.dev.on_async = lambda ln: self.bridge.reply.emit(None, _AsyncLine(ln), "", False)
         self.btn_conn.setText("Disconnect")
+        self._enable_device_ui(True)
         self.cmd("ver")
         self._poll_status()
+        self.wifi.refresh()
 
     def _disconnect(self):
-        if self.btn_stream.isChecked():
-            self.btn_stream.setChecked(False)
+        self.cal_stop.set()
         try:
             self.dev.command("stream off", timeout=1, check=False)
         except Exception:           # noqa: BLE001
             pass
+        self._drop_device()
+
+    def _drop_device(self):
         self.dev.close()
+        self._update_plots()                    # take in the last samples (needs the scale)
         self.dev = None
+        self.streaming = False
+        self.chk_rec.setChecked(False)          # closes the file
+        self._show_toggle(self.btn_stream, False, "Start stream")
+        self._show_toggle(self.btn_rail, False, "Rail ON")
+        self._enable_device_ui(False)
         self.btn_conn.setText("Connect")
         self.lbl_status.setText("disconnected")
+        self.wifi.refresh()
+
+    def _switch_to_wifi(self):
+        if self.cal_thread and self.cal_thread.is_alive():
+            self.statusBar().showMessage("a calibration or sweep is running", 3000)
+            return
+        if self.dev:
+            self._disconnect()
+        self.port_cb.setCurrentText(DEFAULT_HOST)
+        self._connect(DEFAULT_HOST)
+
+    def _on_lost(self, dev, why):
+        """The link broke by itself. Nothing restarts automatically: the device has released
+        the branches (WiFi), and the user decides when to press again."""
+        if dev is not self.dev:
+            return
+        self.cal_stop.set()
+        recording = self.rec_writer is not None
+        port, network = dev.port, dev.network
+        self._drop_device()
+        self.lbl_status.setText(f"CONNECTION LOST ({why})")
+        self._log_line(f"! connection lost: {why}")
+        txt = f"The connection to {port} was lost.\n{why}\n\n"
+        if network:
+            txt += "The device moves its arms back to the top within about 5 s. On battery it goes to sleep " \
+                   "after 30 s: flip it to wake it up.\n"
+        if recording:
+            txt += "The recording was stopped; the data so far is saved.\n"
+        box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Icon.Warning, "Connection lost", txt, parent=self)
+        again = box.addButton("Reconnect", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QtWidgets.QMessageBox.StandardButton.Close)
+        box.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
+        box.buttonClicked.connect(
+            lambda b: b is again and not self.dev and not self.connecting and self._connect(port))
+        box.open()
 
     def _toggle_rail(self, on):
         self.btn_rail.setText("Rail OFF" if on else "Rail ON")
@@ -548,7 +676,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.streaming = False
 
     def _stream_started(self, r):
-        if not r.ok:
+        if not r.ok or not self.dev:
             self.btn_stream.setChecked(False)
             return
         self.streaming = True
@@ -578,26 +706,35 @@ class MainWindow(QtWidgets.QMainWindow):
                 return
             self.rec_file = open(path, "w", newline="")
             self.rec_writer = csv.writer(self.rec_file)
-            hdr = self.dev.header if self.dev and self.dev.header else []
-            self.rec_writer.writerow(["# " + " ".join(f"{k}={v:g}" for k, v in (self.dev.scale if self.dev else {}).items())])
-            if self.dev:
-                self.rec_writer.writerow([f"# pressure zero subtracted (hPa): set={int(self.dev.zero_set)} "
-                                          + " ".join(f"{k}={v:.3f}" for k, v in self.dev.zero.items())])
-            if hdr:
-                self.rec_writer.writerow(hdr)
-            self.statusBar().showMessage(f"recording to {path}", 3000)
+            self.rec_header = False
+            self.statusBar().showMessage(f"recording to {path}" + (
+                "" if self.streaming else " (starts with the stream)"), 5000)
         else:
             self.rec_writer = None
             if self.rec_file:
                 self.rec_file.close()
                 self.rec_file = None
 
+    def _write_rec_header(self):
+        dev = self.dev
+        if not dev:
+            return
+        self.rec_writer.writerow(["# " + " ".join(f"{k}={v:g}" for k, v in dev.scale.items())])
+        self.rec_writer.writerow([f"# pressure zero subtracted (hPa): set={int(dev.zero_set)} "
+                                  + " ".join(f"{k}={v:.3f}" for k, v in dev.zero.items())])
+        self.rec_writer.writerow(dev.header)
+
     def _poll_status(self):
         if not self.dev:
             return
+        # Every poll is answered, so a longer silence means the device is out of reach (TCP
+        # itself takes much longer to notice). A slow command may hold the replies back.
+        if self.dev.network and time.monotonic() - self.dev.last_rx > max(LOST_S, self.dev.cmd_timeout + 2):
+            self._on_lost(self.dev, "the device stopped answering")
+            return
 
         def show(r):
-            if not r.ok:
+            if not r.ok or not self.dev:
                 return
             kv = r.kv()
             v = int(kv.get("vbat_mv", 0))
@@ -735,12 +872,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
         g3 = QtWidgets.QGroupBox("3. Device (a run only saves a file: upload it to use it)")
         h3 = QtWidgets.QGridLayout(g3)
-        h3.addWidget(QtWidgets.QPushButton(
+        h3.addWidget(self._needs_dev(QtWidgets.QPushButton(
             "Upload latest to device", clicked=self._cal_upload,
-            toolTip="Shaft + platform (+ force) of the selected branch, stored in the device NVS"), 0, 0)
-        h3.addWidget(QtWidgets.QPushButton("Show device cal", clicked=lambda: self.cmd(
+            toolTip="Shaft + platform (+ force) of the selected branch, stored in the device NVS")), 0, 0)
+        h3.addWidget(self._needs_dev(QtWidgets.QPushButton("Show device cal", clicked=lambda: self.cmd(
             f"cal {self.cal_branch.currentText()} show", cb=lambda r: self.cal_log.appendPlainText(
-                ("device: " if r.ok else "ERR ") + r.status))), 0, 1)
+                ("device: " if r.ok else "ERR ") + r.status)))), 0, 1)
         h3.addWidget(QtWidgets.QLabel("Force source"), 1, 0)
         self.cu_src = QtWidgets.QComboBox()
         self.cu_src.addItems(["auto", "pressure", "stretch"])
@@ -800,10 +937,8 @@ class MainWindow(QtWidgets.QMainWindow):
         return w
 
     def _cal_busy(self, busy):
-        self.btn_cs.setEnabled(not busy)
-        self.btn_cp.setEnabled(not busy)
-        self.btn_cf.setEnabled(not busy)
-        self.btn_sw.setEnabled(not busy)
+        for btn in (self.btn_cs, self.btn_cp, self.btn_cf, self.btn_sw):
+            btn.setEnabled(not busy and self.dev is not None)
         self.btn_cstop.setEnabled(busy)
 
     def _cal_start(self, kind, fn):
@@ -1125,6 +1260,11 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.rec_file:
             self.rec_file.close()
         super().closeEvent(ev)
+
+
+def hide_password(line: str) -> str:
+    """Keep WiFi passwords out of the console log."""
+    return re.sub(r'(?i)^(\s*wifi\s+set\s+(?:"(?:\\.|[^"\\])*"|\S+)\s+).+$', r"\1********", line)
 
 
 class _AsyncLine:

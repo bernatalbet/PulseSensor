@@ -798,7 +798,8 @@ void ctrl_link_lost(void)
 {
     for (int b = 0; b < NUM_BRANCHES; b++) {
         ctrl_mode_t m = s_br[b].mode;
-        if (m == CTRL_POS || m == CTRL_PRESS || m == CTRL_FORCE) {
+        /* RETENSION too: it would resume the previous target when done */
+        if (m == CTRL_POS || m == CTRL_PRESS || m == CTRL_FORCE || m == CTRL_RETENSION) {
             ctrl_pos(b, 0.0f);
         }
     }

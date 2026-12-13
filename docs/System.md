@@ -180,7 +180,7 @@ Streaming at 200 Hz can't use sleep modes, so the firmware cuts the continuous l
 | Measure | Where |
 |---------|-------|
 | WiFi stays in modem sleep (`WIFI_PS_MIN_MODEM`) while streaming; frames go out in ~100 ms batches (`STREAM_BATCH_MS`), awake ~10 ms after each burst | `stream.c`, `link_wifi.c`, `sdkconfig.defaults` |
-| WiFi max TX power 8.5 dBm (`LINK_WIFI_TX_POWER_QDBM`) | `link_wifi.h` |
+| WiFi TX power follows the signal: 8.5 dBm when strong (≥ −55 dBm), 17 dBm when weak (≤ −62 dBm) (`LINK_WIFI_TX_MIN/MAX_QDBM`) | `link_wifi.h` |
 | CPU at 80 MHz; pbus bit timing uses absolute deadlines so SCL stays at 100 kHz | `sdkconfig.defaults`, `pbus.c` |
 | TMAG5273 in trigger mode: 3 mA only during the ~0.7 ms conversion, ~5 µA otherwise | `tmag5273.c`, `sense.c` |
 

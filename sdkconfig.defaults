@@ -26,3 +26,5 @@ CONFIG_ESP_WIFI_SLP_DEFAULT_MIN_ACTIVE_TIME=10
 CONFIG_ESP_WIFI_SLP_IRAM_OPT=y
 # Room for ~2 batches in flight while ACKs are buffered by the AP
 CONFIG_LWIP_TCP_SND_BUF_DEFAULT=16384
+# Abort (RST) the connection of a client that is gone, see link_wifi.c
+CONFIG_LWIP_SO_LINGER=y

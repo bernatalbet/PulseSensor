@@ -147,7 +147,7 @@ Guards (+ = cord wound / platform toward the wrist):
 | overload | `p_dc > pmax` (300 hPa) or force > `fmax` (8 N) | `relief` (or brake if uncalibrated) |
 | stall | duty ≥ 25 % and < 0.5° in 100 ms for 400 ms | back off 300 ms, flag |
 | stroke | `x_shaft > travel + 0.2 mm` while winding | stop winding, flag |
-| link lost | WiFi client disconnects | branches in pos/press go to 0 mm |
+| link lost | WiFi client disconnects or is silent for 5 s | branches in pos/press go to 0 mm |
 | watchdog | `ctrl wdt <ms>` without `ping`/`ctrl` | branches in pos/press go to 0 mm |
 
 **Force.** Estimated from the pressure DC or from the cord stretch `x_shaft − x_plat`.
@@ -193,10 +193,37 @@ calibration must be off during a new one, and that `brk` must exceed the normal 
 
 ## 8. WiFi
 
-`wifi set <ssid> <pass>` (over USB) stores the credentials in NVS and connects. The device
-appears as `pulsesensor.local`, and the TCP server on port 3333 speaks exactly the USB
-protocol. Host: `Device("tcp://pulsesensor.local:3333")`, or type that address in the GUI.
-Power save is off while a client is connected. Stream at 200 Hz ≈ 70 KB/s.
+The device is a WiFi client (station) of the home/lab router, 2.4 GHz. It appears as
+`pulsesensor.local`, and the TCP server on port 3333 speaks exactly the USB protocol. It has no
+AP mode: an AP can't sleep its radio, and the PC would lose its own network. Where no suitable
+network exists (login pages, user names, client isolation), use the PC's Mobile Hotspot
+(2.4 GHz) as a normal saved network.
+
+Set it up over USB with the **WiFi...** button of the GUI, or with the commands:
+
+| Command | Action |
+|---------|--------|
+| `wifi` | state, network, IP, signal, last error (`password`, `not_found`, `security`, `no_ip`, `refused`) |
+| `wifi scan` | visible networks, strongest first |
+| `wifi set "<ssid>" "<password>"` | save (up to 4 networks, NVS) and connect now |
+| `wifi list`, `wifi forget "<ssid>"`, `wifi clear` | saved networks |
+
+Arguments in quotes may contain spaces (`\"` and `\\` are escapes). Names in replies are
+percent-encoded. With several saved networks the device joins the strongest one and retries
+every 2–10 s.
+
+**Lost link.** One client at a time. A client that sends nothing for 5 s
+(`LINK_WIFI_SILENCE_S`) is dropped: its stream stops and the branches go to 0 mm. The Python
+transport sends an empty line every second; other clients must do the same. It doesn't count
+as `ping`, so `ctrl wdt` still detects a hung application. The GUI reports a lost connection
+after ~6 s without data and never restarts the stream or the control by itself.
+
+**Finding the device.** Host: `Device("tcp://pulsesensor.local:3333")`. If the name doesn't
+resolve, the last known IP is tried (`~/.pulsesensor.json`) and the answer to `ver` is checked.
+
+There is no access control: anyone on the same network can connect and move the motors.
+
+WiFi stays in modem sleep while streaming. Stream at 200 Hz ≈ 70 KB/s.
 
 ## 9. Status
 
@@ -210,7 +237,7 @@ Power save is off while a client is connected. Stream at 200 Hz ≈ 70 KB/s.
 | 6 | Flip wake | builds |
 | 7 | Calibration (host + upload + NVS + on-device use) | sim/host-tested |
 | 8 | Closed loop + safety guards | host-tested (C) |
-| 9 | WiFi STA + mDNS + TCP | builds; host transport loopback-tested |
+| 9 | WiFi STA + mDNS + TCP | builds; host transport + GUI tested against a fake device |
 | 11 | Force calibration (scale) + force control + pulse sweep | host/sim-tested (C + Python) |
 | 10 | Polish: sleep current measurement, OTA (optional), threshold tuning on HW | after first boards |
 

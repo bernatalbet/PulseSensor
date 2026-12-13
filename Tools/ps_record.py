@@ -15,7 +15,7 @@ from pulsesensor import Device
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("csv")
-    ap.add_argument("--port")
+    ap.add_argument("--port", help="COM port or tcp://pulsesensor.local (default: USB auto-detect)")
     ap.add_argument("-s", "--seconds", type=float, default=0)
     ap.add_argument("--div", type=int, default=1)
     args = ap.parse_args()
@@ -46,11 +46,13 @@ def main():
                      + " ".join(f"zero_{k}={v:.3f}" for k, v in dev.zero.items()) + "\n")
         t0 = time.monotonic()
         try:
-            while not args.seconds or time.monotonic() - t0 < args.seconds:
+            while not dev.lost and (not args.seconds or time.monotonic() - t0 < args.seconds):
                 time.sleep(0.5)
                 print(f"\r{n['rows']} rows, {n['flagged']} flagged, {n['gaps']} gaps", end="", flush=True)
         except KeyboardInterrupt:
             pass
+        if dev.lost:
+            raise SystemExit(f"\nconnection lost: {dev.lost} (rows so far are saved)")
         dev.command("stream off", check=False)
         print(f"\n{dev.command('sense stats').status}")
 

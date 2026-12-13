@@ -3,6 +3,8 @@
  */
 #include "console_usb.h"
 #include "proto.h"
+#include "ctrl.h"
+#include "stream.h"
 
 #include <stdbool.h>
 #include <string.h>
@@ -35,6 +37,15 @@ static volatile int64_t s_last_cmd_us = -60000000;
 bool console_usb_active(void)
 {
     return usb_serial_jtag_is_connected() && (esp_timer_get_time() - s_last_cmd_us) < 30000000;
+}
+
+void console_usb_unplugged(void)
+{
+    s_last_cmd_us = -60000000;
+    if (stream_sink() == &s_io) {
+        stream_stop();
+        ctrl_link_lost();
+    }
 }
 
 static void console_task(void *arg)

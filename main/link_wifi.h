@@ -1,27 +1,52 @@
 /*
  * WiFi station + TCP server for the ASCII protocol (same commands and stream as USB).
  *
- *   wifi set <ssid> <pass>   store credentials (NVS) and connect
+ *   wifi set "<ssid>" "<pass>"   save the network (NVS, up to 4) and connect to it now
  *   host: pulsesensor.local:3333  (mDNS, service _pulsesensor._tcp)
  *
- * One client at a time. When the client disconnects, its stream stops and any branch
- * under position/pressure control is released back to the top (ctrl_link_lost).
+ * The device joins the strongest saved network it finds and keeps retrying.
+ *
+ * One client at a time. The client must send something (an empty line is enough) at
+ * least every LINK_WIFI_SILENCE_S. When it disconnects or goes silent, its stream stops
+ * and any branch under control is released back to the top (ctrl_link_lost).
  */
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include "esp_err.h"
 
 #define LINK_WIFI_PORT      3333
 #define LINK_WIFI_HOSTNAME  "pulsesensor"
+#define LINK_WIFI_MAX_NETS  4
 
-/* Max TX power in 0.25 dBm units (34 = 8.5 dBm; default was 20 dBm). The host
- * is close: lower power cuts the TX current peaks. Raise if the link drops. */
-#define LINK_WIFI_TX_POWER_QDBM 34
+/* A client silent for this long is gone (PC asleep, router off): TCP alone would
+ * need minutes to notice. The host tools send a keep-alive every second. */
+#define LINK_WIFI_SILENCE_S 5
 
-void      link_wifi_start(void);            /* no-op without stored credentials */
-void      link_wifi_stop(void);
+/* TX power in 0.25 dBm units: low (8.5 dBm) with a good signal, which cuts the TX
+ * current peaks, high (17 dBm) with a weak one. */
+#define LINK_WIFI_TX_MIN_QDBM 34
+#define LINK_WIFI_TX_MAX_QDBM 68
+
+typedef struct {
+    char ssid[33];
+    int8_t rssi;
+    uint8_t channel;
+    const char *auth;       /* open, wep, wpa, wpa2, wpa3, enterprise, other */
+    bool saved;
+} link_wifi_net_t;
+
+void      link_wifi_start(void);            /* the radio stays off without saved networks */
+void      link_wifi_stop(void);             /* before deep sleep; not restartable */
 bool      link_wifi_client_connected(void);
-esp_err_t link_wifi_set_credentials(const char *ssid, const char *pass);
-void      link_wifi_clear_credentials(void);
-int       link_wifi_status(char *buf, size_t n);
+
+/* Save (or update) a network and connect to it now; the connection itself is
+ * asynchronous, see link_wifi_status. ESP_ERR_NO_MEM: all slots are used. */
+esp_err_t link_wifi_set(const char *ssid, const char *pass);
+esp_err_t link_wifi_forget(const char *ssid);       /* NULL = all */
+int       link_wifi_saved(char ssid[LINK_WIFI_MAX_NETS][33]);
+
+/* Blocking scan (2.4 GHz), strongest first, one entry per name. */
+esp_err_t link_wifi_scan(link_wifi_net_t *out, int max, int *n);
+int       link_wifi_status(char *buf, size_t n);    /* "key=value ..." */

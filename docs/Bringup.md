@@ -83,9 +83,14 @@ face up. The face-up axis is set in `main/flip.c` (rev 1: Z−, i.e. `az` ≈ �
 
 | Step | Action | Expect |
 |------|--------|--------|
-| 1 | Over USB: `wifi set <ssid> <password>` | `connected=1 ip=... mdns=pulsesensor.local` |
-| 2 | GUI port box: `tcp://pulsesensor.local:3333` → Connect | Same GUI over WiFi; stream at 200 Hz, `q_drops` stays 0 |
-| 3 | Disconnect WiFi while a branch holds a position | Branch goes back to 0 mm (link lost) |
+| 1 | GUI over USB → **WiFi...** → Scan, choose, password, **Save and connect** | `Connected to ...` with IP and signal. A wrong password is reported |
+| 2 | **Switch this program to WiFi** (or port box `tcp://pulsesensor.local:3333` → Connect) | Same GUI over WiFi |
+| 3 | `python Tools/ps_record.py wifi.csv -s 300 --port tcp://pulsesensor.local` | ~60000 rows, 0 gaps; `q_drops` stays 0 |
+| 4 | **Nothing on the wrist.** Branch A at 1 mm, then turn off the PC's WiFi | Branch goes back to 0 mm within ~5 s; the GUI reports the lost connection |
+| 5 | Same, but put the PC to sleep | Same; after waking the PC, Reconnect works (flip the device if it went to sleep) |
+| 6 | Same, but power off the router | Same; the device rejoins by itself when the router is back |
+| 7 | Stream over USB, then pull the cable | Stream ends, rail off; on battery deep sleep after 30 s without a WiFi client |
+| 8 | Battery current: WiFi idle, and streaming | Write the values down (modem sleep should keep the idle average low) |
 
 ## Automated
 
@@ -93,4 +98,6 @@ face up. The face-up axis is set in `main/flip.c` (rev 1: Z−, i.e. `az` ≈ �
 pip install -r Tools/requirements.txt
 python Tools/ps_bringup.py            # sensors, IDs, LEDs
 python Tools/ps_bringup.py --motors   # plus motor jogs (interactive y/n)
+python Tools/tests/test_link.py       # no device needed: network transport
+python Tools/tests/test_gui_wifi.py   # no device needed: WiFi window, lost connection
 ```

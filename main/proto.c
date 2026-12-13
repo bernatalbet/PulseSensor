@@ -1,4 +1,5 @@
 #include "proto.h"
+#include "proto_args.h"
 #include "sys.h"
 
 #include <stdarg.h>
@@ -30,6 +31,7 @@
 #include "freertos/task.h"
 
 #define MAX_ARGS 40
+#define WIFI_SCAN_MAX 24
 
 /* Known parts on the parallel bus */
 #define LPS28_ADDR0     0x5C    /* SA0 = 0 */
@@ -463,24 +465,65 @@ static void cmd_power(proto_io_t *io, int argc, char **argv)
        sys_host_connected(), stream_active(), sys_vbat_mv(), (unsigned long)sys_get_timeout(), sys_seconds_to_sleep());
 }
 
-/* wifi | wifi set <ssid> <password> | wifi clear */
+/* wifi | wifi scan | wifi list | wifi set "<ssid>" "<password>" | wifi forget "<ssid>" | wifi clear
+ * Names in replies are percent-encoded (proto_pct). */
 static void cmd_wifi(proto_io_t *io, int argc, char **argv)
 {
-    char b[200];
-    if (argc >= 3 && !strcasecmp(argv[1], "set")) {
-        esp_err_t e = link_wifi_set_credentials(argv[2], argc >= 4 ? argv[3] : "");
+    char b[480], name[97];
+    const char *sub = argc >= 2 ? argv[1] : "";
+    if (!strcasecmp(sub, "scan")) {
+        link_wifi_net_t *nets = calloc(WIFI_SCAN_MAX, sizeof(*nets));
+        int n = 0;
+        esp_err_t e = nets ? link_wifi_scan(nets, WIFI_SCAN_MAX, &n) : ESP_ERR_NO_MEM;
+        for (int i = 0; i < n; i++) {
+            proto_printf(io, "net ssid=%s rssi=%d ch=%u auth=%s saved=%d\n", proto_pct(name, sizeof(name), nets[i].ssid),
+                         nets[i].rssi, nets[i].channel, nets[i].auth, nets[i].saved);
+        }
+        free(nets);
+        if (e != ESP_OK) {
+            ERR("wifi", esp_err_to_name(e));
+        } else {
+            OK("n=%d\n", n);
+        }
+        return;
+    }
+    if (!strcasecmp(sub, "list")) {
+        char saved[LINK_WIFI_MAX_NETS][33];
+        int n = link_wifi_saved(saved);
+        for (int i = 0; i < n; i++) {
+            proto_printf(io, "saved ssid=%s\n", proto_pct(name, sizeof(name), saved[i]));
+        }
+        OK("n=%d max=%d\n", n, LINK_WIFI_MAX_NETS);
+        return;
+    }
+    if (!strcasecmp(sub, "set") && (argc == 3 || argc == 4)) {
+        esp_err_t e = link_wifi_set(argv[2], argc == 4 ? argv[3] : "");
+        if (e != ESP_OK) {
+            ERR("wifi", e == ESP_ERR_INVALID_ARG ? "name: 1..32 bytes, password: none or 8..64" :
+                        e == ESP_ERR_NO_MEM ? "all slots used, forget a network first" : esp_err_to_name(e));
+            return;
+        }
+    } else if (!strcasecmp(sub, "forget") && argc == 3) {
+        esp_err_t e = link_wifi_forget(argv[2]);
+        if (e != ESP_OK) {
+            ERR("wifi", e == ESP_ERR_NOT_FOUND ? "not a saved network" : esp_err_to_name(e));
+            return;
+        }
+    } else if (!strcasecmp(sub, "clear")) {
+        esp_err_t e = link_wifi_forget(NULL);
         if (e != ESP_OK) {
             ERR("wifi", esp_err_to_name(e));
             return;
         }
-    } else if (argc >= 2 && !strcasecmp(argv[1], "clear")) {
-        link_wifi_clear_credentials();
     } else if (argc >= 2) {
-        ERR("arg", "wifi [set <ssid> <password> | clear]");
+        ERR("arg", "wifi [scan | list | set \"<ssid>\" \"<password>\" | forget \"<ssid>\" | clear]");
         return;
     }
-    link_wifi_status(b, sizeof(b));
-    OK("%s\n", b);
+    /* longer than the proto_printf buffer */
+    size_t k = strlcpy(b, "OK ", sizeof(b));
+    link_wifi_status(b + k, sizeof(b) - k - 1);
+    strlcat(b, "\n", sizeof(b));
+    io->write(io, b, strlen(b));
 }
 
 static void cmd_reboot(proto_io_t *io, int argc, char **argv)
@@ -946,7 +989,7 @@ static const cmd_t s_cmds[] = {
     {"gpio",   cmd_gpio,   "<n> read pin level | cfg <n..> pad config (pulls)"},
     {"echo",   cmd_echo,   "[on|off] console echo"},
     {"power",  cmd_power,  "[timeout <s>] auto-sleep status / timeout"},
-    {"wifi",   cmd_wifi,   "[set <ssid> <pass> | clear] WiFi station + TCP server (port 3333)"},
+    {"wifi",   cmd_wifi,   "[scan|list|set \"<ssid>\" \"<pass>\"|forget \"<ssid>\"|clear] WiFi (TCP port 3333)"},
     {"sleep",  cmd_sleep,  "enter deep sleep (wake: USB / accel)"},
     {"reboot", cmd_reboot, "restart"},
 };
@@ -962,10 +1005,10 @@ static void cmd_help(proto_io_t *io, int argc, char **argv)
 void proto_exec(proto_io_t *io, char *line)
 {
     char *argv[MAX_ARGS];
-    int argc = 0;
-    char *save = NULL;
-    for (char *t = strtok_r(line, " \t", &save); t && argc < MAX_ARGS; t = strtok_r(NULL, " \t", &save)) {
-        argv[argc++] = t;
+    int argc = proto_split(line, argv, MAX_ARGS);
+    if (argc < 0) {
+        ERR("arg", "missing closing quote");
+        return;
     }
     if (argc == 0) {
         return;
