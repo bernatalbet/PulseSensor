@@ -25,7 +25,8 @@ components/
   battery/         BATT_GATE pulse + ADC
   leds/            LEDC pattern engine
 Tools/
-  pulsesensor/     link (serial + TCP), calib (math), calrun (procedures + upload)
+  pulsesensor/     link (serial + TCP), calib (math), calrun (procedures + upload),
+                   scale (force scale: load cell + HX711 on its own ESP32-S3)
   ps_gui.py        control panel: live plots, control, motors, calibration, recording, console
   ps_term.py       text console    ps_bringup.py  board check    ps_record.py  CSV recorder
   tests/           calibration math, simulated device, host-compiled firmware control test

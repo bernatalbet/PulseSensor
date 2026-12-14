@@ -82,3 +82,4 @@ Tools/tests/host/*.exe
 
 # Measurement data written by the GUI
 Tools/sweeps/
+Tools/calib/*

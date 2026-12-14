@@ -8,7 +8,6 @@ from __future__ import annotations
 import glob
 import json
 import os
-import re
 import threading
 import time
 from typing import Callable
@@ -385,48 +384,7 @@ def upload(dev, branch: str, shaft: dict | None = None, plat: dict | None = None
     return r.status
 
 
-# ------------------------------------------------------------------------------ scale
-class SerialScale:
-    """Lab scale with a serial/USB output. Takes the first number of each line; unit from
-    the line (g, kg, N) or the default. read() waits for the value to settle."""
-
-    _NUM = re.compile(r"([-+]?\d+(?:\.\d+)?)\s*(kg|g|N)?", re.IGNORECASE)
-
-    def __init__(self, port: str, baud: int = 9600, unit: str = "g"):
-        import serial as _serial
-        self.ser = _serial.Serial(port, baud, timeout=0.1)
-        self.unit = unit
-        self.vals: list[tuple[float, float]] = []
-        self._stop = False
-        threading.Thread(target=self._run, daemon=True).start()
-
-    @staticmethod
-    def to_newton(v: float, unit: str) -> float:
-        u = unit.lower()
-        return v * 9.80665e-3 if u == "g" else v * 9.80665 if u == "kg" else v
-
-    def _run(self):
-        buf = b""
-        while not self._stop:
-            buf += self.ser.read(64)
-            while b"\n" in buf:
-                ln, buf = buf.split(b"\n", 1)
-                m = self._NUM.search(ln.decode(errors="ignore"))
-                if m:
-                    self.vals.append((time.monotonic(), self.to_newton(float(m.group(1)), m.group(2) or self.unit)))
-                    self.vals = self.vals[-200:]
-
-    def read(self, prompt: str = "") -> float | None:
-        time.sleep(1.0)
-        now = time.monotonic()
-        recent = [v for t, v in self.vals if now - t < 1.0]
-        return float(np.mean(recent)) if recent else None
-
-    def close(self):
-        self._stop = True
-        self.ser.close()
-
-
+# ------------------------------------------------------------------------------ force
 def _ctrl_status(dev, b: str) -> dict:
     r = dev.command("ctrl", timeout=3.0, check=False)
     for ln in r.lines:
@@ -438,7 +396,7 @@ def _ctrl_status(dev, b: str) -> dict:
 def _run_force(self, b: str, step_mm: float, settle_s: float, avg_s: float, f_max: float,
                p_max: float, read_force) -> dict:
     """Scale calibration: rubber on a scale under the head of branch b, device fixed.
-    read_force(prompt) -> scale force in N (None aborts)."""
+    read_force(seconds) -> mean scale force (N) over the last seconds; raises if not valid."""
     kp = lambda: self.dev.scale.get("p_lsb_per_hpa", 2048.0)
     self.coll.reset()
     self.cmd("stream on")
@@ -466,36 +424,30 @@ def _run_force(self, b: str, step_mm: float, settle_s: float, avg_s: float, f_ma
     self.cmd("ctrl zero")
     self.sleep(1.0)
     p0, _ = window(0.5)
-    f0 = read_force("Head NOT touching the rubber. Tare the scale (or read it) and enter the value")
-    if f0 is None:
-        raise Aborted()
+    f0 = read_force(1.0)                           # head not touching: whatever the scale reads is its zero
+    self.log(f"scale at the start (subtracted): {f0:.3f} N")
     pts = []
 
-    def measure(pos, up, k):
+    def measure(pos, up):
         self.cmd(f"ctrl {b} pos {pos:.3f}")
         self.sleep(settle_s, b)
         check_fault()
         p, sv = window(avg_s)
-        f = read_force(f"{'Up' if up else 'Down'} step {k}: x = {pos:.2f} mm, pressure {p - p0:.1f} hPa. "
-                       f"Enter the scale reading")
-        if f is None:
-            raise Aborted()
+        f = read_force(avg_s)                      # same time window as the pressure
         pts.append((p - p0, sv, f - f0, up))
         self.log(f"x={pos:.2f} mm  p={p - p0:7.2f} hPa  stretch={sv:.3f} mm  F={f - f0:.3f} N")
         return p - p0, f - f0
 
     try:
-        positions, pos, k = [], 0.0, 0
+        positions, pos = [], 0.0
         while pos + step_mm <= travel - 0.2:
             pos += step_mm
-            k += 1
             positions.append(pos)
-            p, f = measure(pos, True, k)
+            p, f = measure(pos, True)
             if f >= f_max or p >= p_max:
                 break
         for pos in reversed([0.0] + positions[:-1]):
-            k += 1
-            measure(pos, False, k)
+            measure(pos, False)
     finally:
         self.dev.command(f"ctrl {b} pos 0", check=False)
         self.coll.active = False

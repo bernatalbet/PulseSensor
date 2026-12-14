@@ -213,7 +213,11 @@ class Device:
             self.ser = SerialTransport(port, baud)
             self._start()
             self.command("echo off", timeout=1.0, check=False)
-            self.name = self.command("ver", timeout=1.0, check=False).kv().get("name")
+            r = self.command("ver", timeout=1.0, check=False)
+            if r.ok and r.status.startswith("PulseScale"):
+                self.close()
+                raise RuntimeError(f"{port} is the force scale, not a PulseSensor: choose another port")
+            self.name = r.kv().get("name")
             remember_device(self.name)
 
     def _open_network(self, url: str):

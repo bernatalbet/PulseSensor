@@ -13,16 +13,25 @@ All 9 pressure sensors are sampled at the same instant, at 200 Hz.
 
 ## 2. Force calibration (bench)
 
-**Setup:** soft rubber (Shore 10A) on a precision scale under the head of one branch, device
+**Setup:** soft rubber (Shore 10A) on the force scale under the head of one branch, device
 fixed so that the branch can only press the rubber. Shaft and platform calibrations must
 already be uploaded (the run uses position steps).
 
+**Force scale:** a 20 kg load cell + HX711 on a second ESP32-S3, firmware in the
+`PulseSensorSerialScale` project (wiring and protocol in its README). It has its own USB port:
+choose it in the Force section and press Connect. The zero and the calibration are kept in
+the scale.
+- *Calibrate once:* scale **horizontal** and empty → **Zero**; put an object on it whose
+  weight you measured with a calibrated scale (1 kg or more is good), type its grams →
+  **Calibrate to**. From then on it reads newtons.
+- *Zero* again, with nothing on it, whenever the scale is moved or tilted. Only the component
+  of the force along the axis of the load cell is measured, so press along that axis.
+
 **Procedure** (GUI → Calibration → Force):
 1. The old force calibration is disabled, the branch goes to the top, the pressure baseline
-   is captured, and you tare/read the scale.
+   is captured, and the scale reading (the weight of the rubber) is stored and subtracted.
 2. The branch steps down (default 0.2 mm). Each step waits for the rubber to settle (creep,
-   default 3 s), averages the device readings, and asks for the scale reading (typed in g
-   or N, or read from a serial scale). It stops at the force or pressure limit, then steps
+   default 3 s), then averages the device and the scale over the same time window. It stops at the force or pressure limit, then steps
    back up (hysteresis).
 3. Two tables are fitted, each with up to 16 points:
    - **from pressure:** mean DC of the 3 sensors (hPa) → N

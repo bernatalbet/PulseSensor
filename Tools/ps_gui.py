@@ -9,7 +9,6 @@ from __future__ import annotations
 import csv
 import json
 import os
-import queue
 import re
 import sys
 import threading
@@ -22,6 +21,7 @@ from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
 from pulsesensor import Device, Reply, calib, calrun
 from pulsesensor.link import DEFAULT_HOST, ESPRESSIF_VID, host_url, known_devices, remember_device
+from scale_panel import ScalePanel, is_scale_port
 from status_panel import StatusPanel, known, missing
 from wifi_panel import WifiPanel
 
@@ -54,7 +54,6 @@ class Bridge(QtCore.QObject):
     opened = QtCore.Signal(object)                      # Device | Exception
     lost = QtCore.Signal(object, str)                   # device, reason
     stored = QtCore.Signal()                            # the device's calibration changed
-    ask = QtCore.Signal(str)                            # worker asks the user for a scale reading
 
 
 def moving_avg_remove(y: np.ndarray, n: int) -> np.ndarray:
@@ -97,12 +96,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.bridge.reply.connect(self._on_reply)
         self.bridge.cal_log.connect(lambda t: self.cal_log.appendPlainText(t))
         self.bridge.cal_done.connect(self._cal_finished)
-        self.bridge.ask.connect(self._ask_force)
         self.bridge.stored.connect(self.read_health)
         self.bridge.opened.connect(self._opened)
         self.bridge.lost.connect(self._on_lost)
         self.connecting = False
-        self.answers: queue.Queue = queue.Queue()
+        self.cal_busy = False
         self.coll = calrun.Collector()
         self.cal_stop = threading.Event()
         self.cal_thread = None
@@ -588,9 +586,10 @@ class MainWindow(QtWidgets.QMainWindow):
     # ------------------------------------------------------------------ actions
     def _refresh_ports(self, select: str | None = None):
         self.port_cb.clear()
-        ports = sorted(serial.tools.list_ports.comports(), key=lambda p: p.vid != ESPRESSIF_VID)
+        ports = sorted(serial.tools.list_ports.comports(), key=lambda p: (p.vid != ESPRESSIF_VID, is_scale_port(p)))
         for p in ports:
-            self.port_cb.addItem(f"{p.device}" + (" (ESP32)" if p.vid == ESPRESSIF_VID else ""), p.device)
+            self.port_cb.addItem(p.device + (" (force scale)" if is_scale_port(p) else
+                                             " (ESP32)" if p.vid == ESPRESSIF_VID else ""), p.device)
         for url in [host_url(n) for n in known_devices()] or [DEFAULT_HOST]:
             self.port_cb.addItem(url, url)
         if select and (i := self.port_cb.findData(select)) >= 0:
@@ -981,7 +980,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _calib_tab(self):
         w = QtWidgets.QWidget()
         h = QtWidgets.QHBoxLayout(w)
-        left = QtWidgets.QWidget(maximumWidth=360)
+        left = QtWidgets.QWidget()
         lv = QtWidgets.QVBoxLayout(left)
         row = QtWidgets.QHBoxLayout()
         row.addWidget(QtWidgets.QLabel("Branch"))
@@ -1024,22 +1023,18 @@ class MainWindow(QtWidgets.QMainWindow):
 
         g4 = QtWidgets.QGroupBox("Force  (rubber on a scale, device fixed)")
         f4 = QtWidgets.QFormLayout(g4)
-        f4.addRow(QtWidgets.QLabel("Needs shaft + platform uploaded. Head starts\nabove the rubber; tare the scale when asked."))
+        f4.addRow(QtWidgets.QLabel("Needs shaft + platform uploaded, and the force\nscale connected. Head starts above the rubber."))
         self.cf_step = QtWidgets.QDoubleSpinBox(minimum=0.05, maximum=1.0, value=0.2, singleStep=0.05, decimals=2, suffix=" mm")
-        self.cf_settle = QtWidgets.QDoubleSpinBox(minimum=0.5, maximum=30, value=3.0, suffix=" s")
+        self.cf_settle = QtWidgets.QDoubleSpinBox(minimum=1.0, maximum=30, value=3.0, suffix=" s")
         self.cf_fmax = QtWidgets.QDoubleSpinBox(minimum=0.5, maximum=30, value=6.0, decimals=1, suffix=" N")
         self.cf_pmax = QtWidgets.QDoubleSpinBox(minimum=10, maximum=2000, value=300, decimals=0, suffix=" hPa")
-        self.cf_scale = QtWidgets.QComboBox()
-        self.cf_scale.addItems(["manual, grams", "manual, newtons", "serial scale"])
-        self.cf_port = QtWidgets.QLineEdit(placeholderText="COM5 (serial scale)")
-        self.cf_baud = QtWidgets.QComboBox()
-        self.cf_baud.addItems(["9600", "2400", "4800", "19200", "38400", "115200"])
+        self.scale_panel = ScalePanel(lambda: self.dev.port if self.dev else None)
+        self.scale_panel.changed.connect(self._cal_buttons)
+        f4.addRow(self.scale_panel)
         f4.addRow("Step", self.cf_step)
         f4.addRow("Settle per step (rubber creep)", self.cf_settle)
         f4.addRow("Stop at force", self.cf_fmax)
         f4.addRow("Stop at pressure", self.cf_pmax)
-        f4.addRow("Scale", self.cf_scale)
-        f4.addRow("Serial port / baud", self._hbox(self.cf_port, self.cf_baud))
         self.btn_cf = QtWidgets.QPushButton("Run force calibration", clicked=self._cal_run_force)
         f4.addRow(self.btn_cf)
         lv.addWidget(g4)
@@ -1058,19 +1053,27 @@ class MainWindow(QtWidgets.QMainWindow):
         h3.addWidget(self.cu_src, 1, 1)
         lv.addWidget(g3)
 
-        row = QtWidgets.QHBoxLayout()
+        stop_row = QtWidgets.QHBoxLayout()
         self.btn_cstop = QtWidgets.QPushButton("STOP", clicked=self.cal_stop.set, enabled=False)
         self.btn_cstop.setStyleSheet("font-weight: bold; color: #c00")
-        row.addWidget(self.btn_cstop)
-        row.addWidget(QtWidgets.QPushButton("Open result...", clicked=self._cal_open))
-        lv.addLayout(row)
+        stop_row.addWidget(self.btn_cstop)
+        stop_row.addWidget(QtWidgets.QPushButton("Open result...", clicked=self._cal_open))
         self.cal_summary = QtWidgets.QLabel("")
         self.cal_summary.setWordWrap(True)
         self.cal_summary.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
         lv.addWidget(self.cal_summary)
         self.cal_log = QtWidgets.QPlainTextEdit(readOnly=True)
+        self.cal_log.setMinimumHeight(80)
         lv.addWidget(self.cal_log, 1)
-        h.addWidget(left)
+        scroll = QtWidgets.QScrollArea(widgetResizable=True)    # taller than a small screen
+        scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(left)
+        scroll.setFixedWidth(380)
+        col = QtWidgets.QVBoxLayout()
+        col.addWidget(scroll, 1)
+        col.addLayout(stop_row)             # outside the scroll area: STOP is always visible
+        h.addLayout(col)
 
         self.cal_tabs = QtWidgets.QTabWidget()
         gs = pg.GraphicsLayoutWidget()
@@ -1111,9 +1114,17 @@ class MainWindow(QtWidgets.QMainWindow):
         return w
 
     def _cal_busy(self, busy):
-        for btn in (self.btn_cs, self.btn_cp, self.btn_cf, self.btn_sw):
-            btn.setEnabled(not busy and self.dev is not None)
+        self.cal_busy = busy
+        self.scale_panel.lock(busy)
         self.btn_cstop.setEnabled(busy)
+        self._cal_buttons()
+
+    def _cal_buttons(self):
+        on = not self.cal_busy and self.dev is not None
+        for btn in (self.btn_cs, self.btn_cp, self.btn_sw):
+            btn.setEnabled(on)
+        self.btn_cf.setEnabled(on and self.scale_panel.ready())
+        self.btn_cf.setToolTip("" if self.scale_panel.ready() else "Connect the force scale first (and calibrate it)")
 
     def _cal_start(self, kind, fn):
         if not self.dev:
@@ -1162,34 +1173,12 @@ class MainWindow(QtWidgets.QMainWindow):
             return res
         self._cal_start("platform", fn)
 
-    def _ask_force(self, prompt):
-        unit = "g" if self.cf_scale.currentIndex() == 0 else "N"
-        v, ok = QtWidgets.QInputDialog.getDouble(self, "Scale reading", f"{prompt}  [{unit}]", 0.0, -1e6, 1e6, 3)
-        self.answers.put(calrun.SerialScale.to_newton(v, unit) if ok else None)
-
     def _cal_run_force(self):
-        b = self.cal_branch.currentText()
+        b, scale = self.cal_branch.currentText(), self.scale_panel.scale
         step, settle, fmax, pmax = self.cf_step.value(), self.cf_settle.value(), self.cf_fmax.value(), self.cf_pmax.value()
-        scale = None
-        if self.cf_scale.currentIndex() == 2:
-            try:
-                scale = calrun.SerialScale(self.cf_port.text().strip(), int(self.cf_baud.currentText()))
-            except Exception as e:      # noqa: BLE001
-                QtWidgets.QMessageBox.warning(self, "Scale", str(e))
-                return
-            read = scale.read
-        else:
-            def read(prompt):
-                self.bridge.ask.emit(prompt)
-                return self.answers.get()
-
-        def fn(run):
-            try:
-                return run.run_force(b, step, settle, min(1.0, settle / 2), fmax, pmax, read)
-            finally:
-                if scale:
-                    scale.close()
-        self._cal_start("force", fn)
+        if not self.scale_panel.ready():
+            return
+        self._cal_start("force", lambda run: run.run_force(b, step, settle, min(1.0, settle / 2), fmax, pmax, scale.mean))
 
     def _cal_open(self):
         path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open calibration", calrun.CALIB_DIR, "JSON (*.json)")
@@ -1457,6 +1446,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cal_stop.set()
         if self.dev:
             self._disconnect()
+        self.scale_panel.shutdown()
         if self.rec_file:
             self.rec_file.close()
         super().closeEvent(ev)

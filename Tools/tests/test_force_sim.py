@@ -20,7 +20,7 @@ def test_force_cal_and_sweep():
     rng = np.random.default_rng(3)
     try:
         # 1. scale calibration on branch A (scale reading = true force + 5 mN noise)
-        read = lambda prompt: dev.true_force("A") + rng.normal(0, 0.005)
+        read = lambda seconds: dev.true_force("A") + rng.normal(0, 0.005)
         res = run.run_force("A", step_mm=0.3, settle_s=0.4, avg_s=0.3, f_max=5.0, p_max=300, read_force=read)
         fp, fs = res["from_pressure"], res["from_stretch"]
         print(f"force cal: {res['points']} points, max {res['f_max_N']:.2f} N; pressure rms {fp['rms_N']:.3f} N, "
