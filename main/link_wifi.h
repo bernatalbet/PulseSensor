@@ -2,13 +2,14 @@
  * WiFi station + TCP server for the ASCII protocol (same commands and stream as USB).
  *
  *   wifi set "<ssid>" "<pass>"   save the network (NVS, up to 4) and connect to it now
- *   host: pulsesensor.local:3333  (mDNS, service _pulsesensor._tcp)
+ *   name <name>                  network name, default "pulsesensor"
+ *   host: <name>.local:3333  (mDNS, service _pulsesensor._tcp)
  *
  * The device joins the strongest saved network it finds and keeps retrying.
  *
  * One client at a time. The client must send something (an empty line is enough) at
  * least every LINK_WIFI_SILENCE_S. When it disconnects or goes silent, its stream stops
- * and any branch under control is released back to the top (ctrl_link_lost).
+ * and the arms go back to the top.
  */
 #pragma once
 #include <stdbool.h>
@@ -17,7 +18,9 @@
 #include "esp_err.h"
 
 #define LINK_WIFI_PORT      3333
-#define LINK_WIFI_HOSTNAME  "pulsesensor"
+#define LINK_WIFI_HOSTNAME  "pulsesensor"   /* default name, see link_wifi_set_name */
+#define LINK_WIFI_NAME_MAX  24
+#define LINK_WIFI_NAME_BUF  33              /* a name taken on the network gets a suffix (-2) */
 #define LINK_WIFI_MAX_NETS  4
 
 /* A client silent for this long is gone (PC asleep, router off): TCP alone would
@@ -49,4 +52,7 @@ int       link_wifi_saved(char ssid[LINK_WIFI_MAX_NETS][33]);
 
 /* Blocking scan (2.4 GHz), strongest first, one entry per name. */
 esp_err_t link_wifi_scan(link_wifi_net_t *out, int max, int *n);
+/* Name on the network (<name>.local): letters, digits and '-'. */
+void      link_wifi_name(char out[LINK_WIFI_NAME_BUF]);
+esp_err_t link_wifi_set_name(const char *name);
 int       link_wifi_status(char *buf, size_t n);    /* "key=value ..." */

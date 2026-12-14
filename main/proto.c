@@ -43,7 +43,7 @@
 
 void proto_printf(proto_io_t *io, const char *fmt, ...)
 {
-    char buf[256];
+    char buf[400];                  /* longest reply line: ctrl status, cal show */
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(buf, sizeof(buf), fmt, ap);
@@ -86,7 +86,25 @@ static void cmd_help(proto_io_t *io, int argc, char **argv);
 static void cmd_ver(proto_io_t *io, int argc, char **argv)
 {
     const esp_app_desc_t *d = esp_app_get_description();
-    OK("%s %s idf=%s built=%s %s\n", d->project_name, d->version, d->idf_ver, d->date, d->time);
+    char name[LINK_WIFI_NAME_BUF];
+    link_wifi_name(name);
+    OK("%s %s idf=%s built=%s %s name=%s\n", d->project_name, d->version, d->idf_ver, d->date, d->time, name);
+}
+
+static void cmd_name(proto_io_t *io, int argc, char **argv)
+{
+    if (argc >= 2) {
+        esp_err_t e = argc == 2 ? link_wifi_set_name(argv[1]) : ESP_ERR_INVALID_ARG;
+        if (e != ESP_OK) {
+            ERR("name", e == ESP_ERR_INVALID_ARG ? "1..24 letters, digits or '-'" : esp_err_to_name(e));
+            return;
+        }
+        OK("set\n");
+        return;
+    }
+    char name[LINK_WIFI_NAME_BUF];
+    link_wifi_name(name);
+    OK("name=%s\n", name);
 }
 
 static void cmd_status(proto_io_t *io, int argc, char **argv)
@@ -609,11 +627,20 @@ static void cmd_press(proto_io_t *io, int argc, char **argv)
         if (!need_rail(io)) {
             return;
         }
+        for (int b = 0; b < NUM_BRANCHES; b++) {
+            ctrl_status_t st;
+            ctrl_get_status(b, &st);
+            if (st.mode != CTRL_IDLE) {
+                ERR("zero", "a branch is being controlled (use: ctrl park)");
+                return;
+            }
+        }
         e = sense_zero_capture(1.0f, argc >= 3, rep, sizeof(rep));
         if (e != ESP_OK) {
             ERR("zero", rep[0] ? rep : esp_err_to_name(e));
             return;
         }
+        ctrl_zero();                /* nothing touches: also the moment for the control's baseline */
         sense_zero_get(z);
         for (int l = 0; l < PBUS_NUM_LANES; l++) {
             proto_printf(io, "%s %9.3f hPa\n", pbus_lane_name(l), z[l]);
@@ -989,6 +1016,7 @@ static const cmd_t s_cmds[] = {
     {"gpio",   cmd_gpio,   "<n> read pin level | cfg <n..> pad config (pulls)"},
     {"echo",   cmd_echo,   "[on|off] console echo"},
     {"power",  cmd_power,  "[timeout <s>] auto-sleep status / timeout"},
+    {"name",   cmd_name,   "[<name>] name on the network (<name>.local)"},
     {"wifi",   cmd_wifi,   "[scan|list|set \"<ssid>\" \"<pass>\"|forget \"<ssid>\"|clear] WiFi (TCP port 3333)"},
     {"sleep",  cmd_sleep,  "enter deep sleep (wake: USB / accel)"},
     {"reboot", cmd_reboot, "restart"},

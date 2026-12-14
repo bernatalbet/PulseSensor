@@ -102,9 +102,20 @@ def test_close_is_not_a_loss():
 
 def test_fallback_to_last_ip():
     f = FakeDevice()
-    link.remember_ip("127.0.0.1")
+    link.remember_device("no-such-device-ps", "127.0.0.1")
     with Device(f.url("no-such-device-ps.local")) as d:
         assert d.ip == "127.0.0.1"
+    f.name = "PulseSensor 0.1.0 name=left-arm"          # the IP now belongs to our other device
+    try:
+        Device(f.url("no-such-device-ps.local"))
+        raise AssertionError("connected to the wrong device")
+    except ConnectionError as e:
+        assert "another device, 'left-arm'" in str(e)
+    with Device(f.url()) as d:                          # by IP: any device is fine
+        assert d.name == "left-arm"
+    assert link.known_devices()["left-arm"] == "127.0.0.1"
+    link.remember_device("right", "127.0.0.1", forget="left-arm")
+    assert "left-arm" not in link.known_devices() and "right" in link.known_devices()
     other = FakeDevice(name="Toaster")
     try:
         Device(other.url("no-such-device-ps.local"))

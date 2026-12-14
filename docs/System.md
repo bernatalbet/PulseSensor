@@ -173,7 +173,7 @@ low before it releases SCL high or enables the motor drivers.
 
 ---
 
-## 3b. Power (250 mAh cell)
+## 3b. Power (320 mAh cell)
 
 Streaming at 200 Hz can't use sleep modes, so the firmware cuts the continuous loads:
 
@@ -274,4 +274,4 @@ stateDiagram-v2
 | Shaft angle (ellipse + LUT), per branch | `cal <b> shaft/lut/commit` (GUI: Calibration) | Cord detached, motor at 80 %: ~25 rpm, 18–26° p-p non-linearity → ~2° rms |
 | Platform = arm travel (top, travel, height table), per branch | `cal <b> plat/tab/commit` (GUI: Calibration) | Start with the arm at the top, cord just taut; tension direction given (rev 1: **−**). Firmware `ctrl <b> probe` drives continuously and brakes within ~80 ms: take-up until the arm moves (cap 60°), down until the arm stops while the shaft turns (rate-relative, speed independent), then releases exactly what it wound (the cord is held by friction and slips off with slack; the arm may not rise by itself). Table from the down sweep only |
 | Force tables, per branch | `cal <b> force/fp/fs` | Rubber on a scale |
-| Pressure zero, per sensor | `press zero` / `press zero show` / `press zero clear` | Arms parked, nothing touching. Subtracted from every frame; sent as `#ZERO` in the stream header. `press zero common` shifts all 9 by the mean change (ambient drift), RAM only |
+| Pressure zero, per sensor | `press zero` / `press zero show` / `press zero clear` | Arms parked, nothing touching. Subtracted from every frame; sent as `#ZERO` in the stream header. `press zero common` shifts all 9 by the mean change (ambient drift), RAM only. Both also take the control's own pressure reference again (`ctrl zero`), which is independent of the stored zero; refused while a branch is controlled |

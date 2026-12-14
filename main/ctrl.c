@@ -247,8 +247,8 @@ static void estimate(int b, br_t *r, const cal_data_t *c, const sense_sample_t *
     const float k = 1.0f / lps28_lsb_per_hpa();
     for (int i = 0; i < 3; i++) {
         int l = b * 3 + i;
-        if (!(s->p_nack & (1u << l))) {
-            sum += (float)s->p[l] * k;
+        if (!((s->p_nack | s->p_stale) & (1u << l))) {  /* stale: e.g. 0 in the first slot */
+            sum += (float)s->p_abs[l] * k;  /* a new zero must not move the baseline */
             cnt++;
         }
     }

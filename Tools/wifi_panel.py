@@ -4,9 +4,9 @@ The scan runs on the device (it only sees 2.4 GHz networks), normally over USB.
 """
 from __future__ import annotations
 
-from pyqtgraph.Qt import QtCore, QtWidgets
+from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
-from pulsesensor.link import parse_kv, quote, remember_ip
+from pulsesensor.link import parse_kv, quote, remember_device
 
 ERRORS = {
     "password": "wrong password?",
@@ -37,6 +37,19 @@ class WifiPanel(QtWidgets.QDialog):
         v.addWidget(self.lbl)
         self.btn_use = QtWidgets.QPushButton("Switch this program to WiFi", clicked=self.use_wifi.emit)
         v.addWidget(self.btn_use)
+
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QLabel("Device name"))
+        self.name = QtWidgets.QLineEdit(maxLength=24)
+        self.name.setValidator(QtGui.QRegularExpressionValidator(
+            QtCore.QRegularExpression("[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?")))
+        self.name.setToolTip("Letters, digits and '-'. Give each device its own name: it is reached at <name>.local")
+        self.name.returnPressed.connect(self.rename)
+        row.addWidget(self.name, 1)
+        row.addWidget(QtWidgets.QLabel(".local"))
+        self.btn_name = QtWidgets.QPushButton("Rename", clicked=self.rename)
+        row.addWidget(self.btn_name)
+        v.addLayout(row)
 
         g = QtWidgets.QGroupBox("Networks")
         gv = QtWidgets.QVBoxLayout(g)
@@ -91,6 +104,10 @@ class WifiPanel(QtWidgets.QDialog):
         on = self.main.dev is not None
         for w in (self.btn_scan, self.btn_join, self.btn_forget):
             w.setEnabled(on)
+        named = on and self.main.dev.name is not None       # None: older firmware
+        self.name.setEnabled(named)
+        self.btn_name.setEnabled(named)
+        self.name.setText(self.main.dev.name if named else "")
         self.btn_use.setEnabled(False)
         self.trying = None
         self.polling = False
@@ -122,7 +139,7 @@ class WifiPanel(QtWidgets.QDialog):
         err = kv.get("err", "-")
         if up:
             txt = f"Connected to {ssid}   IP {kv.get('ip')}   signal {kv.get('rssi')} dBm"
-            remember_ip(kv.get("ip", ""))
+            remember_device(self.main.dev.name, kv.get("ip"))
         elif state == "off":
             txt = "WiFi is off: no saved networks."
         elif state == "waiting":
@@ -142,6 +159,23 @@ class WifiPanel(QtWidgets.QDialog):
                 self.btn_join.setEnabled(True)
                 if up:
                     self.pw.clear()
+
+    def rename(self):
+        new = self.name.text().lower()
+        if not self.main.dev or new == self.main.dev.name:
+            return
+        if not self.name.hasAcceptableInput():
+            QtWidgets.QMessageBox.warning(self, "WiFi", "Use letters, digits and '-' (not at the ends).")
+            return
+        old = self.main.dev.name
+
+        def done(r):
+            if not r.ok:
+                self.lbl.setText(f"Error: {r.status}")
+            elif self.main.dev:
+                self.name.setText(new)
+                self.main.renamed(old, new)
+        self.main.cmd(f"name {new}", cb=done)
 
     def scan(self):
         self.btn_scan.setEnabled(False)

@@ -21,7 +21,8 @@ import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
 from pulsesensor import Device, Reply, calib, calrun
-from pulsesensor.link import DEFAULT_HOST, ESPRESSIF_VID
+from pulsesensor.link import DEFAULT_HOST, ESPRESSIF_VID, host_url, known_devices, remember_device
+from status_panel import StatusPanel, known, missing
 from wifi_panel import WifiPanel
 
 import serial.tools.list_ports
@@ -30,6 +31,8 @@ LANES = [f"{b}{i}" for b in "ABC" for i in (1, 2, 3)]
 MODES = {0: "idle", 1: "pos", 2: "press", 3: "RETENSION", 4: "RELIEF", 5: "force", 6: "probe"}
 FAULTS = ["slack", "breakaway", "stall", "overpress", "nocal", "sensor", "range", "wdt"]
 BRANCHES = "ABC"
+BAT_LOW_MV = 3500       # the device LED turns red here too
+ARM_DOWN_MM = 0.3       # an arm further out than this is not parked
 LOST_S = 6.0            # WiFi: no data for this long = connection lost
 PEN = ["#e6550d", "#3182bd", "#31a354"]
 pg.setConfigOptions(antialias=False)   # antialiased wide lines are Qt's slowest path
@@ -50,6 +53,7 @@ class Bridge(QtCore.QObject):
     cal_done = QtCore.Signal(str, object, str)          # kind, result | None, saved path
     opened = QtCore.Signal(object)                      # Device | Exception
     lost = QtCore.Signal(object, str)                   # device, reason
+    stored = QtCore.Signal()                            # the device's calibration changed
     ask = QtCore.Signal(str)                            # worker asks the user for a scale reading
 
 
@@ -94,6 +98,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.bridge.cal_log.connect(lambda t: self.cal_log.appendPlainText(t))
         self.bridge.cal_done.connect(self._cal_finished)
         self.bridge.ask.connect(self._ask_force)
+        self.bridge.stored.connect(self.read_health)
         self.bridge.opened.connect(self._opened)
         self.bridge.lost.connect(self._on_lost)
         self.connecting = False
@@ -103,6 +108,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cal_thread = None
         self._alloc(10.0)
         self.dev_widgets: list = []     # only usable with a device connected
+        self.health: dict = {}          # what the device has stored (read_health)
         self._build_ui()
         self._enable_device_ui(False)
 
@@ -120,6 +126,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ctrl_state = {b: (0, 0) for b in BRANCHES}           # latest (mode, fault)
         self.buf = {k: deque(maxlen=n) for k in keys}
 
+    def _clear_plots(self):
+        while self.pending:                 # still belongs to a running recording
+            self._ingest(self.pending.popleft())
+        self._alloc(self.win_sb.value())
+        for c in (c for d in (self.p_curves, self.m_curves, self.i_curves, self.k_curves) for c in d.values()):
+            c.setData([], [])
+            c.getViewBox().enableAutoRange()
+
+    def _clear_plots_soon(self):
+        """After a change in the device: samples from before it are still on their way."""
+        QtCore.QTimer.singleShot(300, self._clear_plots)
+
     def _set_window(self, seconds: float):
         old = self.buf
         self._alloc(seconds)
@@ -127,6 +145,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.buf[k].extend(d)           # keep what is already plotted
 
     def _ingest(self, s):
+        if s["t_us"] == 0:                  # first one after a start (older firmware): no valid time
+            return
         sc = self.dev.scale if self.dev else {}
         kp = sc.get("p_lsb_per_hpa", 2048.0)
         kb = sc.get("mag_mT_full_scale", 133.0) / 32768.0
@@ -174,20 +194,30 @@ class MainWindow(QtWidgets.QMainWindow):
         tb = self.addToolBar("main")
         tb.setMovable(False)
         self.port_cb = QtWidgets.QComboBox(minimumWidth=230, editable=True)
-        self.port_cb.setToolTip("COM port (USB), or tcp://pulsesensor.local:3333 for WiFi (set it up over USB with the WiFi button)")
+        self.port_cb.setToolTip("COM port (USB), or tcp://<device name>.local:3333 for WiFi (set it up over USB with the WiFi button)")
         tb.addWidget(self.port_cb)
-        tb.addAction("↻", self._refresh_ports)
+        tb.addAction("↻", lambda: self._refresh_ports())
         self.btn_conn = QtWidgets.QPushButton("Connect", clicked=self._toggle_connect)
         tb.addWidget(self.btn_conn)
         self.wifi = WifiPanel(self)
         self.wifi.use_wifi.connect(self._switch_to_wifi)
         tb.addWidget(QtWidgets.QPushButton("WiFi...", clicked=lambda: (self.wifi.show(), self.wifi.raise_())))
+        self.status = StatusPanel(self)
+        self.status.open_calib.connect(lambda: (self.tabs.setCurrentWidget(self.calib_w), self.raise_()))
+        self.btn_status = QtWidgets.QPushButton("Device status", clicked=lambda: (self.status.show(), self.status.raise_()))
+        self.btn_status.setToolTip("Calibrations stored in the device, what is missing, and the control state")
+        tb.addWidget(self._needs_dev(self.btn_status))
         tb.addSeparator()
         self.btn_rail = QtWidgets.QPushButton("Rail ON", checkable=True, toggled=self._toggle_rail)
         tb.addWidget(self._needs_dev(self.btn_rail))
         self.btn_stream = QtWidgets.QPushButton("Start stream", checkable=True, toggled=self._toggle_stream)
         tb.addWidget(self._needs_dev(self.btn_stream))
-        tb.addWidget(QtWidgets.QLabel("  200 Hz fixed   Plot time span "))
+        tb.addWidget(QtWidgets.QLabel("  200 Hz fixed   "))
+        self.lbl_bat = QtWidgets.QLabel()
+        self.lbl_bat.setToolTip("Battery voltage (while charging over USB it reads higher). Recorded as vbat_mv")
+        tb.addWidget(self.lbl_bat)
+        self._show_battery(0)
+        tb.addWidget(QtWidgets.QLabel("   Plot time span "))
         self.win_sb = QtWidgets.QDoubleSpinBox(minimum=2, maximum=120, value=10, suffix=" s")
         self.win_sb.setToolTip("Seconds shown in the live plots. It does not affect the recording.")
         self.win_sb.valueChanged.connect(self._set_window)
@@ -236,7 +266,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ctrl_w = self._ctrl_tab()
         self.tabs.addTab(self.ctrl_w, "Control")
         self.tabs.addTab(self._sweep_tab(), "Pulse sweep")
-        self.tabs.addTab(self._calib_tab(), "Calibration")
+        self.calib_w = self._calib_tab()
+        self.tabs.addTab(self.calib_w, "Calibration")
         self.console_w = self._console_tab()
         self.tabs.addTab(self.console_w, "Console")
 
@@ -249,13 +280,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.avg_cb = QtWidgets.QComboBox()
         self.avg_cb.addItems(["4", "8", "16", "32"])     # conversion must end within the 5 ms slot
         self.avg_cb.setCurrentText("8")
+        tip = ("Internal readings averaged inside each sample. The rate stays 200 Hz: more averaging only "
+               "means less noise (and a little more battery).")
+        self.avg_cb.setToolTip(tip)
         f.addRow("Pressure averaging", self.avg_cb)
-        self.plane_cb = QtWidgets.QComboBox()
-        self.plane_cb.addItems(["xz", "xy", "yz", "off"])
-        f.addRow("Shaft angle plane", self.plane_cb)
         self.mavg_cb = QtWidgets.QComboBox()
         self.mavg_cb.addItems(["1x", "2x", "4x", "8x", "16x", "32x"])
         self.mavg_cb.setCurrentText("8x")
+        self.mavg_cb.setToolTip(tip)
         f.addRow("Magnetic averaging", self.mavg_cb)
         f.addRow(QtWidgets.QPushButton("Apply", clicked=self._apply_sensors))
         return g
@@ -276,32 +308,32 @@ class MainWindow(QtWidgets.QMainWindow):
             self.c_force = getattr(self, "c_force", {})
             self.c_force[b] = frc
             grid.addWidget(pos, 2 * r + 1, 0)
-            grid.addWidget(QtWidgets.QPushButton("Pos", clicked=lambda _=0, b=b: self.cmd(
+            grid.addWidget(QtWidgets.QPushButton("Pos", clicked=lambda _=0, b=b: self.move(
                 f"ctrl {b} pos {self.c_pos[b].value():.3f}")), 2 * r + 1, 1)
             grid.addWidget(prs, 2 * r + 1, 2)
-            grid.addWidget(QtWidgets.QPushButton("Press", clicked=lambda _=0, b=b: self.cmd(
+            grid.addWidget(QtWidgets.QPushButton("Press", clicked=lambda _=0, b=b: self.move(
                 f"ctrl {b} press {self.c_press[b].value():.1f}")), 2 * r + 1, 3)
             row = QtWidgets.QHBoxLayout()
             row.addWidget(frc)
-            row.addWidget(QtWidgets.QPushButton("Force", clicked=lambda _=0, b=b: self.cmd(
+            row.addWidget(QtWidgets.QPushButton("Force", clicked=lambda _=0, b=b: self.move(
                 f"ctrl {b} force {self.c_force[b].value():.2f}")))
-            row.addWidget(QtWidgets.QPushButton("Idle", clicked=lambda _=0, b=b: self.cmd(f"ctrl {b} idle")))
-            row.addWidget(QtWidgets.QPushButton("Clear", clicked=lambda _=0, b=b: self.cmd(f"ctrl {b} clear")))
+            row.addWidget(QtWidgets.QPushButton("Stop", clicked=lambda _=0, b=b: self.cmd(f"ctrl {b} idle"),
+                                                toolTip="Brake this motor where it is and end its control"))
+            row.addWidget(QtWidgets.QPushButton("Clear", clicked=lambda _=0, b=b: self.cmd(f"ctrl {b} clear"),
+                                                toolTip="Clear the faults of this branch (needed after a breakaway)"))
             grid.addLayout(row, 2 * r + 1, 4)
-        btn_all = QtWidgets.QPushButton("ALL IDLE", clicked=lambda: self.cmd("ctrl all idle"))
-        btn_all.setStyleSheet("font-weight: bold; color: #c00")
+        btn_all = QtWidgets.QPushButton("STOP ALL", clicked=lambda: self.cmd("ctrl all idle"))
+        btn_all.setToolTip("Brakes the 3 motors where they are and ends the control. The arms are not lifted: "
+                           "use Park arms for that")
+        btn_all.setStyleSheet("QPushButton:enabled { font-weight: bold; color: #c00 }")
         grid.addWidget(btn_all, 6, 0, 1, 2)
         row = QtWidgets.QHBoxLayout()
         row.addWidget(QtWidgets.QPushButton("Park arms", clicked=lambda: self.cmd("ctrl park", timeout=12),
                                             toolTip="All calibrated arms to the top, then brake"))
-        row.addWidget(QtWidgets.QPushButton("Re-baseline", clicked=lambda: self.cmd("ctrl zero"),
-                                            toolTip="Re-capture the control loop's pressure baseline (RAM)"))
         grid.addLayout(row, 6, 2, 1, 2)
         self.chk_guard = QtWidgets.QCheckBox("Guards", checked=True,
                                              toggled=lambda on: self.cmd(f"ctrl guard {'on' if on else 'off'}"))
         grid.addWidget(self.chk_guard, 6, 4)
-        grid.addWidget(QtWidgets.QPushButton("Status / params", clicked=lambda: (
-            self.cmd("ctrl"), self.cmd("ctrl params"), self.tabs.setCurrentWidget(self.console_w))), 7, 0, 1, 5)
         return g
 
     def _motor_box(self):
@@ -367,6 +399,25 @@ class MainWindow(QtWidgets.QMainWindow):
             p.showGrid(x=True, y=True, alpha=0.3)
             for i in range(3):
                 self.p_curves[f"{b}{i + 1}"] = p.plot(pen=pg.mkPen(PEN[i], width=1), name=f"{b}{i + 1}")
+        # Pressure zero: stored per sensor in the device (NVS) and subtracted by the firmware.
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QPushButton(
+            "Zero pressure", clicked=self._zero_press,
+            toolTip="Moves the arms to the top, then stores each sensor's reading as its zero (kept in the device)"))
+        row.addWidget(QtWidgets.QPushButton(
+            "Follow ambient", clicked=lambda: self.cmd("press zero common", cb=self._zero_done, timeout=8),
+            toolTip="The weather changed since the zero: shift all 9 by the same amount (nothing touching, not saved)"))
+        row.addWidget(QtWidgets.QPushButton(
+            "Read zero", clicked=lambda: self.cmd("press zero show", cb=self._zero_reply)))
+        row.addWidget(QtWidgets.QPushButton(
+            "Clear zero", clicked=lambda: self.cmd("press zero clear", cb=lambda r: self.cmd(
+                "press zero show", cb=self._zero_done))))
+        for i in range(row.count()):
+            self._needs_dev(row.itemAt(i).widget())
+        v.addLayout(row)
+        self.lbl_zero = QtWidgets.QLabel("")
+        self.lbl_zero.setWordWrap(True)
+        v.addWidget(self.lbl_zero)
         return w
 
     def _matrix_tab(self):
@@ -388,29 +439,31 @@ class MainWindow(QtWidgets.QMainWindow):
                 it.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
                 self.mtx.setItem(r, c, it)
         v.addWidget(self.mtx)
-        # Pressure zero: stored per sensor in the device (NVS) and subtracted by the firmware.
-        row = QtWidgets.QHBoxLayout()
-        row.addWidget(QtWidgets.QPushButton(
-            "Zero pressure (save)", clicked=lambda: self.cmd("press zero", cb=self._zero_reply, timeout=8),
-            toolTip="Arms parked at the top, nothing touching: stores each sensor's offset in the device"))
-        row.addWidget(QtWidgets.QPushButton(
-            "Follow ambient", clicked=lambda: self.cmd("press zero common", cb=self._zero_reply, timeout=8),
-            toolTip="Keep the stored per-sensor offsets, shift all by the mean change (not saved)"))
-        row.addWidget(QtWidgets.QPushButton(
-            "Read zero", clicked=lambda: self.cmd("press zero show", cb=self._zero_reply)))
-        row.addWidget(QtWidgets.QPushButton(
-            "Clear zero", clicked=lambda: self.cmd("press zero clear", cb=lambda r: self.cmd(
-                "press zero show", cb=self._zero_reply))))
-        for i in range(row.count()):
-            self._needs_dev(row.itemAt(i).widget())
-        v.addLayout(row)
-        self.lbl_zero = QtWidgets.QLabel("zero: (not read yet)")
-        self.lbl_zero.setWordWrap(True)
-        v.addWidget(self.lbl_zero)
         return w
 
+    def _zero_press(self):
+        if QtWidgets.QMessageBox.question(
+                self, "Zero pressure", "The arms will move to the top, then the 9 sensors are zeroed.\n"
+                "Nothing must touch them: take the device off the wrist.\n\nContinue?"
+        ) != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+        self.cmd("ctrl park", timeout=12, cb=lambda r: self._zero_done(r) if not r.ok else self.cmd(
+            "press zero", cb=self._zero_done, timeout=8))
+
+    def _zero_done(self, r):
+        """The zero changed: show it and start the plots again."""
+        if not self.dev:
+            return
+        if not r.ok:
+            QtWidgets.QMessageBox.warning(self, "Pressure zero", f"Not done:\n{r.status}")
+            return
+        self._zero_reply(r)
+        self.health["zero"] = "zero=1" in r.status
+        self._show_health()
+        self._clear_plots_soon()
+
     def _zero_reply(self, r):
-        if not getattr(r, "ok", False):
+        if not r.ok or not self.dev:
             return
         z = {}
         for ln in r.lines:
@@ -418,8 +471,10 @@ class MainWindow(QtWidgets.QMainWindow):
             if len(parts) >= 2 and parts[0] in LANES:
                 z[parts[0]] = float(parts[1])
         on = "zero=1" in r.status
-        self.lbl_zero.setText(("zero (hPa, subtracted by the firmware): " if on else "zero: not set (raw absolute hPa)  ")
-                              + "  ".join(f"{k} {v:.2f}" for k, v in z.items()))
+        self.dev.zero, self.dev.zero_set = z, on            # for the header of a recording
+        self.lbl_zero.setText("Zero, already subtracted (hPa):  " + "  ".join(f"{k} {v:.2f}" for k, v in z.items())
+                              if on else "Not zeroed: the plots show absolute pressure (about 900-1000 hPa, different "
+                              "for each sensor). Press 'Zero pressure' with nothing touching the sensors.")
 
     def _mag_tab(self):
         gl = pg.GraphicsLayoutWidget()
@@ -531,12 +586,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tabs.setCurrentWidget(self.console_w)
 
     # ------------------------------------------------------------------ actions
-    def _refresh_ports(self):
+    def _refresh_ports(self, select: str | None = None):
         self.port_cb.clear()
         ports = sorted(serial.tools.list_ports.comports(), key=lambda p: p.vid != ESPRESSIF_VID)
         for p in ports:
             self.port_cb.addItem(f"{p.device}" + (" (ESP32)" if p.vid == ESPRESSIF_VID else ""), p.device)
-        self.port_cb.addItem(DEFAULT_HOST, DEFAULT_HOST)
+        for url in [host_url(n) for n in known_devices()] or [DEFAULT_HOST]:
+            self.port_cb.addItem(url, url)
+        if select and (i := self.port_cb.findData(select)) >= 0:
+            self.port_cb.setCurrentIndex(i)
+        elif select and select.startswith("tcp"):
+            self.port_cb.setCurrentText(select)
 
     def _toggle_connect(self):
         if self.dev:
@@ -558,6 +618,10 @@ class MainWindow(QtWidgets.QMainWindow):
             w.setEnabled(on)
         self._cal_busy(bool(self.cal_thread and self.cal_thread.is_alive()))
         self.lbl_hint.setVisible(not on)
+
+    def _show_battery(self, mv: int):
+        self.lbl_bat.setText(f"Battery {mv / 1000:.2f} V" if mv else "Battery -")
+        self.lbl_bat.setStyleSheet("color: #c00; font-weight: bold;" if 0 < mv < BAT_LOW_MV else "")
 
     @staticmethod
     def _show_toggle(btn, on: bool, text: str):
@@ -599,6 +663,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_conn.setText("Disconnect")
         self._enable_device_ui(True)
         self.cmd("ver")
+        self.health = {}
+        self._show_health()
+        self.read_health()
+        self.cmd("sense", cb=self._show_sensors, quiet=True)
         self._poll_status()
         self.wifi.refresh()
 
@@ -618,6 +686,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.chk_rec.setChecked(False)          # closes the file
         self._show_toggle(self.btn_stream, False, "Start stream")
         self._show_toggle(self.btn_rail, False, "Rail ON")
+        self._show_battery(0)
+        self.lbl_zero.clear()
+        self.health = {}
+        self._show_health()
         self._enable_device_ui(False)
         self.btn_conn.setText("Connect")
         self.lbl_status.setText("disconnected")
@@ -627,10 +699,19 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.cal_thread and self.cal_thread.is_alive():
             self.statusBar().showMessage("a calibration or sweep is running", 3000)
             return
+        url = host_url(self.dev.name) if self.dev and self.dev.name else DEFAULT_HOST
         if self.dev:
             self._disconnect()
-        self.port_cb.setCurrentText(DEFAULT_HOST)
-        self._connect(DEFAULT_HOST)
+        self._refresh_ports(url)
+        self._connect(url)
+
+    def renamed(self, old: str | None, new: str):
+        """The WiFi window gave the connected device a new name."""
+        remember_device(new, known_devices().get(old), forget=old)
+        self.dev.name = new
+        if self.dev.network:
+            self.dev.port = host_url(new)       # for "Reconnect"
+        self._refresh_ports(self.dev.port)
 
     def _on_lost(self, dev, why):
         """The link broke by itself. Nothing restarts automatically: the device has released
@@ -670,18 +751,104 @@ class MainWindow(QtWidgets.QMainWindow):
     def _toggle_stream(self, on):
         self.btn_stream.setText("Stop stream" if on else "Start stream")
         if on:
+            self._clear_plots()
             self.cmd("stream on", cb=self._stream_started)
-        else:
+            return
+        down = self._arms_down()
+        if down:
+            box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Icon.Warning, "Stop stream",
+                                        f"Not at the top: {down}.\n\nWithout the stream there is no control: an arm stays "
+                                        "where it is, still pressing, and can't be moved until you start the stream "
+                                        "again.", parent=self)
+            park = box.addButton("Park arms, then stop", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+            stop = box.addButton("Stop anyway", QtWidgets.QMessageBox.ButtonRole.DestructiveRole)
+            box.addButton("Keep streaming", QtWidgets.QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(park)
+            box.exec()
+            if not self.dev:                        # lost meanwhile
+                return
+            if box.clickedButton() is park:
+                self.cmd("ctrl park", timeout=12, cb=self._parked_then_stop)
+                return
+            if box.clickedButton() is not stop:
+                self._show_toggle(self.btn_stream, True, "Stop stream")
+                return
+        self.cmd("stream off")
+        self.streaming = False
+
+    def _parked_then_stop(self, r):
+        if self.dev and r.ok:
             self.cmd("stream off")
             self.streaming = False
+        elif self.dev:
+            self._show_toggle(self.btn_stream, True, "Stop stream")
+            QtWidgets.QMessageBox.warning(self, "Park arms", f"The arms could not be parked:\n{r.status}\n\n"
+                                          "The stream is still running.")
+
+    def _arms_down(self) -> str:
+        out = []
+        for b in BRANCHES:
+            x = self.buf[f"{b}_xs"][-1] if self.buf[f"{b}_xs"] else np.nan
+            if x > ARM_DOWN_MM:                     # False for nan (not calibrated)
+                out.append(f"arm {b} ({x:.1f} mm)")
+        return ", ".join(out)
+
+    def move(self, line: str):
+        """A command that moves an arm: a refusal is shown in a window, not only in the bottom bar."""
+        def done(r):
+            if r.ok or not self.dev:
+                return
+            if "stream on" in r.status:
+                box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Icon.Warning, "The arm did not move",
+                                            "The arms can only be moved while the stream is running: the control and its "
+                                            "protections need the live sensor data.", parent=self)
+                start = box.addButton("Start stream", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+                box.addButton(QtWidgets.QMessageBox.StandardButton.Cancel)
+                box.setInformativeText("Then press the button again.")
+                box.exec()
+                if box.clickedButton() is start and self.dev and not self.btn_stream.isChecked():
+                    self.btn_stream.setChecked(True)
+            else:
+                QtWidgets.QMessageBox.warning(self, "The arm did not move", r.status.partition(" ")[2] or r.status)
+        self.cmd(line, cb=done)
+
+    # ------------------------------------------------------------------ what the device has stored
+    def read_health(self):
+        if not self.dev:
+            return
+
+        def put(key, fn):
+            def cb(r):
+                if r.ok and self.dev:
+                    try:
+                        fn(r)
+                    except (ValueError, KeyError):
+                        return                          # unexpected reply: stays unknown
+                    self._show_health()
+            self.cmd(key, cb=cb, quiet=True)
+        h = self.health
+        for b in BRANCHES:
+            put(f"cal {b} show", lambda r, b=b: h.setdefault("cal", {}).__setitem__(b, r.kv()))
+        put("press zero show", lambda r: (h.__setitem__("zero", "zero=1" in r.status), self._zero_reply(r)))
+        put("ctrl params", lambda r: h.__setitem__("params", r.kv()))
+        put("bat", lambda r: h.__setitem__("bat_gain", int(r.kv()["gain_ppm"])))
+        put("wifi list", lambda r: h.__setitem__("wifi", int(r.kv()["n"])))
+
+    def _show_health(self):
+        n = len(missing(self.health))
+        ok = known(self.health)
+        self.btn_status.setText("Device status" + ("" if not ok else f"  ⚠ {n} missing" if n else "  ✔"))
+        self.btn_status.setStyleSheet("color: #e6820d; font-weight: bold;" if ok and n else "")
+        self.status.update_view()
 
     def _stream_started(self, r):
         if not r.ok or not self.dev:
-            self.btn_stream.setChecked(False)
+            self._show_toggle(self.btn_stream, False, "Start stream")
+            if self.dev:
+                QtWidgets.QMessageBox.warning(self, "Start stream", f"The stream did not start:\n{r.status}")
             return
         self.streaming = True
         self.rate = int(self.dev.scale.get("rate_hz", 200))
-        self._alloc(self.win_sb.value())
         self.flagged = 0
         if not self.btn_rail.isChecked():
             self.btn_rail.blockSignals(True)
@@ -691,12 +858,19 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _apply_sensors(self):
         self.cmd(f"sense press {self.fs_cb.currentText()} {self.avg_cb.currentText()}")
-        self.cmd(f"sense plane shaft {self.plane_cb.currentText()}")
         self.cmd(f"sense magavg {self.mavg_cb.currentIndex()}",
                  cb=lambda r: self.streaming and self.cmd("stream on", cb=self._stream_started))
+        self._clear_plots_soon()
+
+    def _show_sensors(self, r):
+        """Show the settings the device is using."""
+        kv = r.kv() if r.ok else {}
+        for cb, key in ((self.fs_cb, "press_fs"), (self.avg_cb, "press_avg"), (self.mavg_cb, "mag_avg")):
+            if cb.findText(kv.get(key, "")) >= 0:
+                cb.setCurrentText(kv[key])
 
     def _jog(self, b):
-        self.cmd(f"motor {b} {self.m_duty[b].value()} {self.m_ms[b].value()}")
+        self.move(f"motor {b} {self.m_duty[b].value()} {self.m_ms[b].value()}")
 
     def _toggle_record(self, on):
         if on:
@@ -737,10 +911,10 @@ class MainWindow(QtWidgets.QMainWindow):
             if not r.ok or not self.dev:
                 return
             kv = r.kv()
-            v = int(kv.get("vbat_mv", 0))
+            self._show_battery(int(kv.get("vbat_mv", 0)))
             self.lbl_status.setText(
-                f"{self.dev.port}   USB {'yes' if kv.get('usb') == '1' else 'no'}   "
-                f"VBAT {v / 1000:.2f} V   rail {'ON' if kv.get('rail') == '1' else 'off'}   "
+                f"{self.dev.name or ''}   {self.dev.port}   USB {'yes' if kv.get('usb') == '1' else 'no'}   "
+                f"rail {'ON' if kv.get('rail') == '1' else 'off'}   "
                 f"IMU {kv.get('imu')}   wake {kv.get('wake')}")
             rail = kv.get("rail") == "1"
             if rail != self.btn_rail.isChecked():
@@ -950,6 +1124,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cal_stop.clear()
         self._cal_busy(True)
         self.cal_log.clear()
+        self._clear_plots()
         runner = calrun.Runner(self.dev, self.coll, self.bridge.cal_log.emit, self.cal_stop)
 
         def work():
@@ -1050,6 +1225,7 @@ class MainWindow(QtWidgets.QMainWindow):
             try:
                 st = calrun.upload(dev, b, shaft, plat, force, src)
                 self.bridge.cal_log.emit(f"uploaded {b}: {st}")
+                self.bridge.stored.emit()
             except Exception as e:      # noqa: BLE001 - shown to the user
                 self.bridge.cal_log.emit(f"upload failed: {e}")
         self.cal_log.appendPlainText("uploading " + " + ".join(x for x in (sp, pp if plat else None, fp_) if x))
@@ -1183,12 +1359,19 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sw_mode.addItems(["force (N)", "pressure (hPa)"])
         f.addRow("Hold-down", self.sw_mode)
         self.sw_levels = QtWidgets.QLineEdit("0.5:0.5:5")
-        self.sw_levels.setToolTip("start:step:stop  or  a list: 0.5, 1, 2, 3")
+        self.sw_levels.setToolTip("first:step:last  or  a list: 0.5, 1, 2, 3")
         f.addRow("Levels", self.sw_levels)
+        self.sw_info = QtWidgets.QLabel(wordWrap=True)
+        f.addRow("", self.sw_info)
         self.sw_settle = QtWidgets.QDoubleSpinBox(minimum=0.5, maximum=60, value=3, suffix=" s")
         self.sw_rec = QtWidgets.QDoubleSpinBox(minimum=2, maximum=300, value=10, suffix=" s")
         f.addRow("Settle per level", self.sw_settle)
         f.addRow("Record per level", self.sw_rec)
+        for sig in (self.sw_levels.textChanged, self.sw_settle.valueChanged, self.sw_rec.valueChanged):
+            sig.connect(self._sweep_info)
+        self.sw_mode.currentIndexChanged.connect(
+            lambda i: self.sw_levels.setText("20:20:200" if i else "0.5:0.5:5"))
+        self._sweep_info()
         self.btn_sw = QtWidgets.QPushButton("Run sweep", clicked=self._sweep_run)
         f.addRow(self.btn_sw)
         f.addRow(QtWidgets.QPushButton("STOP", clicked=self.cal_stop.set, styleSheet="font-weight: bold; color: #c00"))
@@ -1212,9 +1395,24 @@ class MainWindow(QtWidgets.QMainWindow):
         txt = txt.strip()
         if ":" in txt:
             a, st, b = (float(x) for x in txt.split(":"))
+            if st == 0 or (b - a) / st < 0 or (b - a) / st > 200:
+                raise ValueError("bad step")
             n = int(round((b - a) / st)) + 1
             return [round(a + i * st, 4) for i in range(max(n, 1))]
         return [float(x) for x in txt.replace(";", ",").split(",") if x.strip()]
+
+    def _sweep_info(self):
+        try:
+            lv = self._parse_levels(self.sw_levels.text())
+        except ValueError:
+            lv = []
+        if not lv:
+            self.sw_info.setText("<span style='color:#c00'>Use first:step:last, or a list: 0.5, 1, 2</span>")
+            return
+        unit = "hPa" if self.sw_mode.currentIndex() else "N"
+        t = len(lv) * (self.sw_settle.value() + self.sw_rec.value())
+        txt = ", ".join(f"{x:g}" for x in (lv if len(lv) <= 12 else lv[:4])) + ("" if len(lv) <= 12 else f" ... {lv[-1]:g}")
+        self.sw_info.setText(f"{len(lv)} levels: {txt} {unit}\nTakes about {int(t // 60)} min {int(t % 60)} s")
 
     def _sweep_run(self):
         if not self.dev:
@@ -1222,8 +1420,10 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         try:
             levels = self._parse_levels(self.sw_levels.text())
+            if not levels:
+                raise ValueError("empty")
         except ValueError:
-            QtWidgets.QMessageBox.warning(self, "Sweep", "levels: start:step:stop or a comma list")
+            QtWidgets.QMessageBox.warning(self, "Sweep", "Levels: first:step:last, or a list separated by commas")
             return
         brs = [b for b, c in self.sw_br.items() if c.isChecked()]
         mode = "force" if self.sw_mode.currentIndex() == 0 else "press"

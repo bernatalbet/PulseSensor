@@ -43,6 +43,7 @@ typedef struct {
     int64_t  t_us;                       /* pressure trigger instant */
     int64_t  m_t_us;                     /* magnetic read instant */
     int32_t  p[PBUS_NUM_LANES];          /* raw, see lps28_lsb_per_hpa() */
+    int32_t  p_abs[PBUS_NUM_LANES]; /* same, before the stored zero is subtracted (for the control) */
     int16_t  pt[PBUS_NUM_LANES];         /* 0.01 degC */
     int16_t  imu[6];                     /* ax ay az gx gy gz raw */
     int16_t  mag[PBUS_NUM_LANES][3];     /* latest TMAG frame, valid on SENSE_TMAG_LANES */

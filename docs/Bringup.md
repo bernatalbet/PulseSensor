@@ -57,6 +57,7 @@ inputs are HIGH/HIGH (brake) and that the PWM input shows 20 kHz with its **low*
 | 2 | (your check) lift the protection platform by hand, motor stopped | Magnetic tab: shaft angle barely moves |
 | 3 | Cord on, arm at the **top** (least cord tension, magnets holding it up) → **platform**, tension direction **−** on rev 1 | travel ≈ 6.4 mm, monotonic ≈ 100 %. If the arm goes up instead, the run stops (`rise`) and nothing is saved |
 | 4 | **Upload latest to device**, then **Show device cal** | `shaft=1 ... platform=1` |
+| 4b | GUI → **Device status** | Shows what is stored per branch and what is still missing |
 | 5 | Start stream, Control → A **Pos** 1.0 / 3.0 / 0.5 mm | Control tab: x_shaft follows; x_plat agrees within ~0.1 mm |
 | 6 | Press the head with a finger while holding a position | `x_plat − x_shaft` stays below `brk` (1.0 mm) until the protection really lifts. Use it to tune `ctrl set brk` / `slack` |
 | 7 | Push the head until the protection lifts | `FAULT breakaway`, motor stops; **Clear** to continue |
@@ -89,8 +90,9 @@ face up. The face-up axis is set in `main/flip.c` (rev 1: Z−, i.e. `az` ≈ �
 | 4 | **Nothing on the wrist.** Branch A at 1 mm, then turn off the PC's WiFi | Branch goes back to 0 mm within ~5 s; the GUI reports the lost connection |
 | 5 | Same, but put the PC to sleep | Same; after waking the PC, Reconnect works (flip the device if it went to sleep) |
 | 6 | Same, but power off the router | Same; the device rejoins by itself when the router is back |
-| 7 | Stream over USB, then pull the cable | Stream ends, rail off; on battery deep sleep after 30 s without a WiFi client |
-| 8 | Battery current: WiFi idle, and streaming | Write the values down (modem sleep should keep the idle average low) |
+| 7 | **Nothing on the wrist.** Branch A at 1 mm, then Disconnect / close the GUI (WiFi and USB) | Arm goes to the top: at once over WiFi, after ~5 s over USB |
+| 8 | Stream over USB, then pull the cable | Stream ends, rail off; on battery deep sleep after 30 s without a WiFi client |
+| 9 | Battery current: WiFi idle, and streaming | Write the values down (modem sleep should keep the idle average low) |
 
 ## Automated
 

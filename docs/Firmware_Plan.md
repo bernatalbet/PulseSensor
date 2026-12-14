@@ -147,7 +147,7 @@ Guards (+ = cord wound / platform toward the wrist):
 | overload | `p_dc > pmax` (300 hPa) or force > `fmax` (8 N) | `relief` (or brake if uncalibrated) |
 | stall | duty ≥ 25 % and < 0.5° in 100 ms for 400 ms | back off 300 ms, flag |
 | stroke | `x_shaft > travel + 0.2 mm` while winding | stop winding, flag |
-| link lost | WiFi client disconnects or is silent for 5 s | branches in pos/press go to 0 mm |
+| link lost | host program closed or silent for 5 s (WiFi, USB) | arms parked at the top |
 | watchdog | `ctrl wdt <ms>` without `ping`/`ctrl` | branches in pos/press go to 0 mm |
 
 **Force.** Estimated from the pressure DC or from the cord stretch `x_shaft − x_plat`.
@@ -206,6 +206,7 @@ Set it up over USB with the **WiFi...** button of the GUI, or with the commands:
 | `wifi` | state, network, IP, signal, last error (`password`, `not_found`, `security`, `no_ip`, `refused`) |
 | `wifi scan` | visible networks, strongest first |
 | `wifi set "<ssid>" "<password>"` | save (up to 4 networks, NVS) and connect now |
+| `name [<name>]` | name on the network: `<name>.local`, letters, digits, `-` (default `pulsesensor`) |
 | `wifi list`, `wifi forget "<ssid>"`, `wifi clear` | saved networks |
 
 Arguments in quotes may contain spaces (`\"` and `\\` are escapes). Names in replies are
@@ -213,13 +214,19 @@ percent-encoded. With several saved networks the device joins the strongest one 
 every 2–10 s.
 
 **Lost link.** One client at a time. A client that sends nothing for 5 s
-(`LINK_WIFI_SILENCE_S`) is dropped: its stream stops and the branches go to 0 mm. The Python
-transport sends an empty line every second; other clients must do the same. It doesn't count
+(`LINK_WIFI_SILENCE_S`) is dropped. Whenever a client leaves (closed, crashed, out of reach),
+its stream stops and the arms are parked at the top. The Python transport sends an empty line
+every second, so it is the program that holds the link, not the PC; other clients must do the
+same. Over USB the same rule applies once a program has sent such an empty line with echo off;
+a person typing in a terminal is not timed out. It doesn't count
 as `ping`, so `ctrl wdt` still detects a hung application. The GUI reports a lost connection
 after ~6 s without data and never restarts the stream or the control by itself.
 
 **Finding the device.** Host: `Device("tcp://pulsesensor.local:3333")`. If the name doesn't
-resolve, the last known IP is tried (`~/.pulsesensor.json`) and the answer to `ver` is checked.
+resolve, the last known IP is tried (`~/.pulsesensor.json`) and the name in the answer to `ver`
+is checked. With several devices, give each its own name (GUI: **WiFi...** → Device name); the
+port box lists all devices this PC has seen. Two devices with the same name: the second one
+becomes `<name>-2.local`.
 
 There is no access control: anyone on the same network can connect and move the motors.
 

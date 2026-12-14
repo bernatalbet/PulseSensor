@@ -4,6 +4,7 @@
 #include "console_usb.h"
 #include "proto.h"
 #include "ctrl.h"
+#include "sys.h"
 #include "stream.h"
 
 #include <stdbool.h>
@@ -39,8 +40,27 @@ bool console_usb_active(void)
     return usb_serial_jtag_is_connected() && (esp_timer_get_time() - s_last_cmd_us) < 30000000;
 }
 
+/* Host programs send an empty line every second (echo off); a person at a terminal does
+ * not. Once seen, silence means that the program is gone: same rules as over WiFi. */
+#define HOST_SILENCE_US 5000000
+static volatile bool s_keepalive;
+
+static void host_gone(void)
+{
+    s_keepalive = false;
+    s_last_cmd_us = -60000000;
+    s_io.echo = 1;
+    if (stream_sink() == &s_io) {
+        stream_stop();
+    }
+    if (!stream_active()) {     /* otherwise a WiFi client is in control */
+        sys_park();
+    }
+}
+
 void console_usb_unplugged(void)
 {
+    s_keepalive = false;
     s_last_cmd_us = -60000000;
     if (stream_sink() == &s_io) {
         stream_stop();
@@ -57,8 +77,15 @@ static void console_task(void *arg)
     uint8_t buf[64];
 
     proto_printf(&s_io, "#EVT ready\n");
+    int64_t last_rx = 0;
     for (;;) {
-        int n = usb_serial_jtag_read_bytes(buf, sizeof(buf), portMAX_DELAY);
+        int n = usb_serial_jtag_read_bytes(buf, sizeof(buf), pdMS_TO_TICKS(500));
+        if (n <= 0) {
+            if (s_keepalive && esp_timer_get_time() - last_rx > HOST_SILENCE_US) {
+                host_gone();
+            }
+            continue;
+        }
         for (int i = 0; i < n; i++) {
             char c = (char)buf[i];
             bool crlf = (c == '\n' && prev == '\r');
@@ -75,6 +102,9 @@ static void console_task(void *arg)
                     s_last_cmd_us = esp_timer_get_time();
                     proto_exec(&s_io, line);
                     len = 0;
+                } else if (!s_io.echo) {
+                    s_keepalive = true;
+                    s_last_cmd_us = esp_timer_get_time();
                 }
             } else if (c == 0x08 || c == 0x7F) {     /* backspace */
                 if (len > 0) {
@@ -90,6 +120,7 @@ static void console_task(void *arg)
                 }
             }
         }
+        last_rx = esp_timer_get_time();     /* after the commands: they may take seconds */
     }
 }
 

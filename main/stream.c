@@ -1,5 +1,6 @@
 #include "stream.h"
 #include "sense.h"
+#include "sys.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -44,7 +45,7 @@ static void send_header(proto_io_t *io)
         char c = (char)('A' + br);
         n += snprintf(b + n, sizeof(b) - n, ",%c_xs,%c_xp,%c_f,%c_duty,%c_mode,%c_fault", c, c, c, c, c, c);
     }
-    n += snprintf(b + n, sizeof(b) - n, ",flags\n");
+    n += snprintf(b + n, sizeof(b) - n, ",vbat_mv,flags\n");
     io->write(io, b, (size_t)n);
 
     proto_printf(io, "#SCALE rate_hz=%d div=%d p_lsb_per_hpa=%.0f x_mm_per_lsb=0.01 f_N_per_lsb=0.01 "
@@ -82,6 +83,9 @@ static void stream_task(void *arg)
             blen = 0;
             bframes = 0;
         }
+        if (s.t_us == 0) {                  /* first slot: pressure from before the start, no time */
+            continue;
+        }
         if (!io || (s.seq % (uint32_t)s_div) != 0) {
             continue;
         }
@@ -110,7 +114,7 @@ static void stream_task(void *arg)
         }
         uint32_t flags = (uint32_t)s.p_nack | (uint32_t)s.p_stale << 9 | (uint32_t)s.m_nack << 18 |
                          (uint32_t)s.imu_err << 27 | (uint32_t)dropped << 28;
-        n += snprintf(b + n, sizeof(b) - n, ",%lx\n", (unsigned long)flags);
+        n += snprintf(b + n, sizeof(b) - n, ",%d,%lx\n", sys_vbat_mv(), (unsigned long)flags);
         if (n <= 0 || n >= (int)sizeof(b)) {
             continue;
         }

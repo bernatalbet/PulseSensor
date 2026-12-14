@@ -33,6 +33,7 @@ static gptimer_handle_t s_tmr;
 static SemaphoreHandle_t s_op;          /* serializes all sensor transactions */
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool s_running;
+static volatile bool s_restart;
 static QueueHandle_t s_sub;
 static sense_slot_cb_t s_slot_cb;
 static sense_sample_t s_last;
@@ -93,6 +94,7 @@ static void read_pressure(sense_sample_t *s)
     pbus_lanes_t ack = lps28_read(PBUS_ALL, s->p, s->pt, &rdy);
     s->p_nack = PBUS_ALL & ~ack;
     s->p_stale = ack & ~rdy;
+    memcpy(s->p_abs, s->p, sizeof(s->p_abs));
     if (s_zero_ok) {
         for (int l = 0; l < PBUS_NUM_LANES; l++) {
             if (ack & (1u << l)) {
@@ -191,8 +193,9 @@ static void sense_task(void *arg)
             continue;
         }
         int64_t t0 = esp_timer_get_time();
-        if (!was_running) {                 /* first slot after start */
+        if (!was_running || s_restart) {    /* first slot after start */
             was_running = true;
+            s_restart = false;
             k = 0;
             t_first = t0;
             t_prev_trig = 0;
@@ -306,6 +309,7 @@ esp_err_t sense_start(void)
         return ESP_ERR_INVALID_STATE;
     }
     if (!s_running) {
+        s_restart = true;       /* the task sleeps while stopped, it can't notice by itself */
         s_running = true;
         gptimer_set_raw_count(s_tmr, 0);
         gptimer_start(s_tmr);
@@ -439,7 +443,7 @@ esp_err_t sense_zero_capture(float seconds, bool common_only, char *rep, size_t 
             continue;
         }
         for (int l = 0; l < PBUS_NUM_LANES; l++) {
-            acc[l] += (double)(s.p[l] + s_zero_lsb[l]) / k;   /* undo the active zero */
+            acc[l] += (double)s.p_abs[l] / k;
         }
         cnt++;
     }

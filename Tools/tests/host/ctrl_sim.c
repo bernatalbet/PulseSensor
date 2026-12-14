@@ -14,6 +14,7 @@
 #include <stdlib.h>
 
 int64_t g_now_us;
+static int32_t g_zero;          /* stored pressure zero, LSB */
 
 /* ---------------------------------------------------------------- stubs */
 static float g_duty[3];
@@ -107,7 +108,8 @@ static void make_sample(sense_sample_t *s)
     double p_rel = 20.0 * P.F_skin + 2.0 * sin(2 * M_PI * 1.2 * t);
     for (int l = 0; l < 9; l++) {
         double pr = (l < 3) ? p_rel : 0;
-        s->p[l] = (int32_t)((1013.0 + pr + 0.05 * nrm()) * 2048.0);
+        s->p_abs[l] = (int32_t)((1013.0 + pr + 0.05 * nrm()) * 2048.0);
+        s->p[l] = s->p_abs[l] - g_zero;
     }
     /* shaft sensor (sim_device model) */
     double th = P.th;
@@ -289,6 +291,13 @@ int main(int argc, char **argv)
     s = st();
     check("press 80 hPa on skin", fabs(s.p_dc - 80) < 6 && s.fault == 0,
           "p_dc=%.1f xs=%.3f arm=%.3f F=%.2fN fault=0x%02x", s.p_dc, s.x_shaft, P.x_arm, P.F, s.fault);
+
+    /* "press zero" / "press zero clear" while the control runs */
+    g_zero = 1013 * 2048;
+    run(3.0);
+    s = st();
+    check("pressure zero does not disturb the control", fabs(s.p_dc - 80) < 6 && s.fault == 0 && s.mode == CTRL_PRESS,
+          "p_dc=%.1f xs=%.3f fault=0x%02x", s.p_dc, s.x_shaft, s.fault);
 
     /* slack: arm held down while releasing */
     ctrl_idle(0);

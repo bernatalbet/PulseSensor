@@ -27,25 +27,84 @@ KEEPALIVE_S = 1.0           # the device drops a client that is silent for 5 s
 STATE_FILE = os.path.join(os.path.expanduser("~"), ".pulsesensor.json")
 
 
-def last_ip() -> str | None:
-    """Last IP the device was seen at: used when pulsesensor.local does not resolve."""
+def host_url(name: str) -> str:
+    return f"tcp://{name}.local:{TCP_PORT}"
+
+
+def known_devices() -> dict[str, str | None]:
+    """Devices seen before: name -> last IP, used when <name>.local does not resolve."""
     try:
         with open(STATE_FILE, encoding="utf-8") as f:
-            return json.load(f).get("last_ip")
-    except (OSError, ValueError, AttributeError):
-        return None
+            d = json.load(f)
+        if "devices" not in d:                  # older file, one device
+            return {"pulsesensor": d.get("last_ip")}
+        return dict(d["devices"])
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
 
 
-def remember_ip(ip: str):
-    if ip and ip != last_ip():
+def remember_device(name: str | None, ip: str | None = None, forget: str | None = None):
+    """Add or update a device; forget = its previous name."""
+    old = known_devices()
+    new = {k: v for k, v in old.items() if k != forget}
+    if name:
+        new[name] = ip or new.get(name)
+    if new != old:
         try:
             with open(STATE_FILE, "w", encoding="utf-8") as f:
-                json.dump({"last_ip": ip}, f)
+                json.dump({"devices": new}, f)
         except OSError:
             pass                    # only a convenience
 
 
-class TcpTransport:
+class KeepAlive:
+    """Writes whole lines, and an empty line every second: the device ignores it, but knows
+    that the program is there. It does not count as `ping`, so the control watchdog still
+    notices a hung application."""
+
+    def start_keepalive(self):
+        self._wlock = threading.Lock()
+        self._closed = threading.Event()
+        threading.Thread(target=self._keepalive, daemon=True).start()
+
+    def _keepalive(self):
+        while not self._closed.wait(KEEPALIVE_S):
+            try:
+                self.write(b"\n")
+            except Exception:       # noqa: BLE001 - the reader reports it
+                return
+
+    def write(self, b: bytes):
+        with self._wlock:
+            self._send(b)
+
+    def close(self):
+        self._closed.set()
+        self._close()
+
+
+class SerialTransport(KeepAlive):
+    def __init__(self, port: str, baud: int):
+        # DTR/RTS low before opening: on the USB-Serial-JTAG they drive EN/IO0,
+        # and the default (asserted) lines can reset the S3 or strap it into download mode.
+        self.ser = serial.Serial(None, baud, timeout=0.05, write_timeout=3)
+        self.ser.port = port
+        self.ser.dtr = False
+        self.ser.rts = False
+        self.ser.open()
+        self.start_keepalive()
+
+    def read(self, n: int) -> bytes:
+        return self.ser.read(n)
+
+    def _send(self, b: bytes):
+        self.ser.write(b)
+
+    def _close(self):
+        self.ser.close()
+
+
+class TcpTransport(KeepAlive):
     """Same read/write/close surface as pyserial, over the device's TCP server."""
 
     def __init__(self, host: str, port: int):
@@ -54,18 +113,7 @@ class TcpTransport:
         self.sock = socket.create_connection((self.ip, port), timeout=5)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.sock.settimeout(0.05)
-        self._wlock = threading.Lock()
-        self._closed = threading.Event()
-        threading.Thread(target=self._keepalive, daemon=True).start()
-
-    def _keepalive(self):
-        # An empty line: the device ignores it, but knows the host is there. It does not
-        # count as `ping`, so the control watchdog still notices a hung application.
-        while not self._closed.wait(KEEPALIVE_S):
-            try:
-                self.write(b"\n")
-            except OSError:
-                return              # the reader reports it
+        self.start_keepalive()
 
     def read(self, n: int) -> bytes:
         try:
@@ -76,18 +124,16 @@ class TcpTransport:
             raise OSError("connection closed by the device")
         return d
 
-    def write(self, b: bytes):
+    def _send(self, b: bytes):
         end = time.monotonic() + 5
-        with self._wlock:               # whole lines only
-            while b:
-                try:
-                    b = b[self.sock.send(b):]
-                except socket.timeout:
-                    if time.monotonic() > end:
-                        raise OSError("the device does not accept data") from None
+        while b:
+            try:
+                b = b[self.sock.send(b):]
+            except socket.timeout:
+                if time.monotonic() > end:
+                    raise OSError("the device does not accept data") from None
 
-    def close(self):
-        self._closed.set()
+    def _close(self):
         self.sock.close()
 
 
@@ -160,24 +206,23 @@ class Device:
             raise RuntimeError("no ESP32-S3 USB port found (VID 0x303A); pass --port")
         self.port = port
         self.network = is_network(port)
+        self.name: str | None = None    # on the network (None: older firmware)
         if self.network:
             self._open_network(port)
         else:
-            # DTR/RTS low before opening: on the USB-Serial-JTAG they drive EN/IO0,
-            # and the default (asserted) lines can reset the S3 or strap it into download mode.
-            self.ser = serial.Serial(None, baud, timeout=0.05)
-            self.ser.port = port
-            self.ser.dtr = False
-            self.ser.rts = False
-            self.ser.open()
+            self.ser = SerialTransport(port, baud)
             self._start()
             self.command("echo off", timeout=1.0, check=False)
+            self.name = self.command("ver", timeout=1.0, check=False).kv().get("name")
+            remember_device(self.name)
 
     def _open_network(self, url: str):
         host, tcp_port = split_url(url)
         hosts = [host]
-        if host.endswith(".local") and last_ip():
-            hosts.append(last_ip())
+        want = host.removesuffix(".local").lower() if host.endswith(".local") else None
+        ip = known_devices().get(want)
+        if ip:
+            hosts.append(ip)
         errors = []
         for h in hosts:
             try:
@@ -188,17 +233,22 @@ class Device:
             self._start()
             # > 5 s: the device may first have to notice that a previous client is gone
             r = self.command("ver", timeout=8.0, check=False)
-            if r.ok and r.status.lower().startswith("pulsesensor"):
+            mine = r.ok and r.status.startswith("PulseSensor")
+            self.name = r.kv().get("name") if mine else None
+            if mine and (not want or not self.name or self.name == want):
                 self.ip = self.ser.ip
-                remember_ip(self.ip)
+                remember_device(self.name or want, self.ip)
                 return
             self.close()
-            if r.ok:                        # the remembered IP may belong to something else now
+            # the remembered IP may belong to something else now
+            if mine:
+                errors.append(f"{h}: this is another device, '{self.name}'")
+            elif r.ok:
                 errors.append(f"{h}: not a PulseSensor")
             else:
                 errors.append(f"{h}: connected but no answer ({r.status}). "
                               "Is another program connected to the device?")
-                if self.ser.ip == last_ip():
+                if self.ser.ip == ip:
                     break                   # same address: no need to ask twice
         raise ConnectionError("\n".join(errors))
 

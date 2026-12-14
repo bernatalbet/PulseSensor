@@ -11,6 +11,7 @@
 
 #include "ctrl.h"
 #include "stream.h"
+#include "sys.h"
 
 #include "esp_check.h"
 #include "esp_event.h"
@@ -128,12 +129,18 @@ static void serve_client(int sock)
     if (stream_sink() == &s_tio.io) {
         stream_stop();
     }
-    ctrl_link_lost();
     xSemaphoreTake(s_tio.lock, portMAX_DELAY);
     s_tio.sock = -1;
     xSemaphoreGive(s_tio.lock);
-    s_client = false;
     close(sock);
+    /* Arms to the top, also when the client said "stream off" first: that ends the control
+     * with the arms where they are. Still counts as a client, so the device stays awake. */
+    if (stream_active()) {
+        ctrl_link_lost();           /* a USB host is streaming: don't end its control */
+    } else {
+        sys_park();
+    }
+    s_client = false;
 }
 
 static void server_task(void *arg)
@@ -173,6 +180,7 @@ typedef struct {
 
 static net_t s_nets[LINK_WIFI_MAX_NETS];        /* packed: an empty ssid ends the list */
 static SemaphoreHandle_t s_nets_lock;
+static char s_name[LINK_WIFI_NAME_MAX + 1] = LINK_WIFI_HOSTNAME;
 
 static int nets_find(const char *ssid)          /* call with s_nets_lock held */
 {
@@ -214,6 +222,10 @@ static void nets_load(void)
     if (nvs_open("wifi", NVS_READONLY, &h) != ESP_OK) {
         return;
     }
+    size_t nn = sizeof(s_name);
+    if (nvs_get_str(h, "name", s_name, &nn) != ESP_OK) {
+        strlcpy(s_name, LINK_WIFI_HOSTNAME, sizeof(s_name));
+    }
     size_t n = sizeof(s_nets);
     if (nvs_get_blob(h, "nets", s_nets, &n) != ESP_OK || n != sizeof(s_nets)) {
         memset(s_nets, 0, sizeof(s_nets));
@@ -247,6 +259,8 @@ static volatile bool s_got_ip;
 static volatile uint8_t s_reason;       /* last disconnect reason */
 static const char *volatile s_state = "off";
 static esp_ip4_addr_t s_ip;
+static esp_netif_t *s_netif;
+static bool s_mdns_up;
 static char s_ssid[33];                 /* network in use or being tried */
 static char s_want[33];                 /* try this one first (wifi set) */
 static char s_err_ssid[33];
@@ -263,12 +277,11 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         s_got_ip = true;
         xEventGroupSetBits(s_ev, BIT_GOT_IP);
 #if HAVE_MDNS
-        static bool mdns_up;
-        if (!mdns_up && mdns_init() == ESP_OK) {
-            mdns_hostname_set(LINK_WIFI_HOSTNAME);
+        if (!s_mdns_up && mdns_init() == ESP_OK) {
+            mdns_hostname_set(s_name);
             mdns_instance_name_set("PulseSensor");
             mdns_service_add(NULL, "_pulsesensor", "_tcp", LINK_WIFI_PORT, NULL, 0);
-            mdns_up = true;
+            s_mdns_up = true;
         }
 #endif
     }
@@ -288,10 +301,9 @@ static esp_err_t radio_on(void)         /* call with s_radio held */
         if (e != ESP_OK && e != ESP_ERR_INVALID_STATE) {
             return e;
         }
-        static esp_netif_t *netif;
-        if (!netif) {
-            netif = esp_netif_create_default_wifi_sta();
-            esp_netif_set_hostname(netif, LINK_WIFI_HOSTNAME);
+        if (!s_netif) {
+            s_netif = esp_netif_create_default_wifi_sta();
+            esp_netif_set_hostname(s_netif, s_name);
         }
         wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
         ESP_RETURN_ON_ERROR(esp_wifi_init(&cfg), TAG, "wifi init");
@@ -560,6 +572,56 @@ void link_wifi_stop(void)
     s_got_ip = false;
 }
 
+void link_wifi_name(char out[LINK_WIFI_NAME_BUF])
+{
+    strlcpy(out, s_name, LINK_WIFI_NAME_BUF);
+#if HAVE_MDNS
+    char m[MDNS_NAME_BUF_LEN];
+    if (s_mdns_up && mdns_hostname_get(m) == ESP_OK && m[0]) {
+        strlcpy(out, m, LINK_WIFI_NAME_BUF);
+    }
+#endif
+}
+
+esp_err_t link_wifi_set_name(const char *name)
+{
+    char v[LINK_WIFI_NAME_MAX + 1];
+    size_t n = strlen(name);
+    if (n < 1 || n > LINK_WIFI_NAME_MAX || name[0] == '-' || name[n - 1] == '-') {
+        return ESP_ERR_INVALID_ARG;
+    }
+    for (size_t i = 0; i <= n; i++) {
+        char c = name[i];
+        v[i] = c >= 'A' && c <= 'Z' ? (char)(c + 32) : c;
+        if (c && !(v[i] >= 'a' && v[i] <= 'z') && !(c >= '0' && c <= '9') && c != '-') {
+            return ESP_ERR_INVALID_ARG;
+        }
+    }
+    nvs_handle_t h;
+    esp_err_t e = nvs_open("wifi", NVS_READWRITE, &h);
+    if (e != ESP_OK) {
+        return e;
+    }
+    e = nvs_set_str(h, "name", v);
+    if (e == ESP_OK) {
+        e = nvs_commit(h);
+    }
+    nvs_close(h);
+    if (e != ESP_OK) {
+        return e;
+    }
+    strlcpy(s_name, v, sizeof(s_name));
+    if (s_netif) {
+        esp_netif_set_hostname(s_netif, s_name);    /* the router learns it at the next connection */
+    }
+#if HAVE_MDNS
+    if (s_mdns_up) {
+        e = mdns_hostname_set(s_name);
+    }
+#endif
+    return e;
+}
+
 bool link_wifi_client_connected(void) { return s_client; }
 
 esp_err_t link_wifi_set(const char *ssid, const char *pass)
@@ -707,15 +769,16 @@ int link_wifi_status(char *buf, size_t n)
     if (up && esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
         rssi = ap.rssi;
     }
-    char ssid[97], es[97];
+    char ssid[97], es[97], name[LINK_WIFI_NAME_BUF];
+    link_wifi_name(name);
     proto_pct(ssid, sizeof(ssid), s_ssid[0] ? s_ssid : "-");
     proto_pct(es, sizeof(es), s_err_ssid[0] ? s_err_ssid : "-");
     esp_ip4_addr_t ip = {0};
     if (up) {
         ip = s_ip;
     }
-    return snprintf(buf, n, "state=%s connected=%d ssid=%s ip=" IPSTR " rssi=%d client=%d port=%d mdns=%s "
+    return snprintf(buf, n, "state=%s connected=%d ssid=%s ip=" IPSTR " rssi=%d client=%d port=%d mdns=%s.local "
                             "saved=%d err=%s err_ssid=%s",
                     s_state, up, ssid, IP2STR(&ip), rssi, s_client, LINK_WIFI_PORT,
-                    HAVE_MDNS ? LINK_WIFI_HOSTNAME ".local" : "-", nets_count(), s_err, es);
+                    name, nets_count(), s_err, es);
 }
