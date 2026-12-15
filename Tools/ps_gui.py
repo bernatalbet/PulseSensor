@@ -7,6 +7,7 @@ live plots (pressure / pulse matrix / magnetic / IMU), CSV recording, console.
 from __future__ import annotations
 
 import csv
+import math
 import json
 import os
 import re
@@ -28,8 +29,11 @@ from wifi_panel import WifiPanel
 import serial.tools.list_ports
 
 LANES = [f"{b}{i}" for b in "ABC" for i in (1, 2, 3)]
-MODES = {0: "idle", 1: "pos", 2: "press", 3: "RETENSION", 4: "RELIEF", 5: "force", 6: "probe"}
+MODES = {0: "idle", 1: "pos", 2: "press", 3: "RETENSION", 4: "RELIEF", 5: "force", 6: "probe", 7: "wave"}
 FAULTS = ["slack", "breakaway", "stall", "overpress", "nocal", "sensor", "range", "wdt"]
+FAULT_TEXT = {"slack": "loose cord", "breakaway": "arm not following the cord", "stall": "motor did not turn",
+              "overpress": "too much pressure", "nocal": "not calibrated", "sensor": "sensor error",
+              "range": "stroke limit", "wdt": "host silent"}
 BRANCHES = "ABC"
 BAT_LOW_MV = 3500       # the device LED turns red here too
 ARM_DOWN_MM = 0.3       # an arm further out than this is not parked
@@ -56,27 +60,25 @@ class Bridge(QtCore.QObject):
     stored = QtCore.Signal()                            # the device's calibration changed
 
 
-def moving_avg_remove(y: np.ndarray, n: int) -> np.ndarray:
-    """y minus its centered n-point moving average (the DC trend). Within n/2 of either end
-    there is no full window, so the trend is continued linearly from the nearest full
-    windows: a drifting baseline does not leak into the newest data. O(len(y))."""
-    m = len(y)
-    if m < 3:
-        return y - (y.mean() if m else 0.0)
-    x = np.arange(m, dtype=float)
-    if m <= n or n < 3:                           # less than one window: remove a line
-        return y - np.polyval(np.polyfit(x, y, 1), x)
-    c = np.concatenate(([0.0], np.cumsum(y, dtype=float)))
-    h = n // 2
-    trend = np.empty(m)
-    v = slice(h, m - (n - h) + 1)                 # centres of full windows
-    trend[v] = (c[n:] - c[:-n]) / n
-    k = max(2, min(h, (m - n) // 2 + 1))          # full-window points used for each end fit
-    j0, j1 = h, m - (n - h)                       # first / last full-window centre
-    for idx, seg in ((np.arange(0, j0), np.arange(j0, j0 + k)), (np.arange(j1 + 1, m), np.arange(j1 - k + 1, j1 + 1))):
-        if len(idx):
-            trend[idx] = np.polyval(np.polyfit(seg.astype(float), trend[seg], 1), idx.astype(float))
-    return y - trend
+class PastAverage:
+    """y minus the mean of its last n samples (this one included), one sample at a time. Only
+    past data is used, so a value, once computed, never changes. With several beats in the
+    window the pulse is kept and only the slow trend (hold-down, breathing, drift) goes."""
+
+    def __init__(self, n: int, history=()):
+        self.n, self.win, self.sum, self.k = max(1, n), deque(), 0.0, 0
+        for v in history:
+            self.push(v)
+
+    def push(self, v: float) -> float:
+        self.win.append(v)
+        self.sum += v
+        if len(self.win) > self.n:
+            self.sum -= self.win.popleft()
+        self.k += 1
+        if self.k % 20000 == 0:                   # no rounding drift on long runs
+            self.sum = math.fsum(self.win)
+        return v - self.sum / len(self.win)
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -105,6 +107,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cal_stop = threading.Event()
         self.cal_thread = None
         self._alloc(10.0)
+        self._ac_reset()
         self.dev_widgets: list = []     # only usable with a device connected
         self.health: dict = {}          # what the device has stored (read_health)
         self._build_ui()
@@ -118,7 +121,7 @@ class MainWindow(QtWidgets.QMainWindow):
     # ------------------------------------------------------------------ data
     def _alloc(self, window_s: float):
         n = max(10, int(self.rate * window_s))
-        keys = ["t"] + LANES + [f"{b}{r}_{a}" for b in BRANCHES for r in "sp" for a in "xyz"] \
+        keys = ["t"] + LANES + [f"{ln}_ac" for ln in LANES] + [f"{b}{r}_{a}" for b in BRANCHES for r in "sp" for a in "xyz"] \
             + [f"{b}s_ang" for b in BRANCHES] + ["ax", "ay", "az", "gx", "gy", "gz"] \
             + [f"{b}_{k}" for b in BRANCHES for k in ("xs", "xp", "duty", "pm", "f")]
         self.ctrl_state = {b: (0, 0) for b in BRANCHES}           # latest (mode, fault)
@@ -128,6 +131,7 @@ class MainWindow(QtWidgets.QMainWindow):
         while self.pending:                 # still belongs to a running recording
             self._ingest(self.pending.popleft())
         self._alloc(self.win_sb.value())
+        self._ac_reset()
         for c in (c for d in (self.p_curves, self.m_curves, self.i_curves, self.k_curves) for c in d.values()):
             c.setData([], [])
             c.getViewBox().enableAutoRange()
@@ -142,6 +146,24 @@ class MainWindow(QtWidgets.QMainWindow):
         for k, d in old.items():
             self.buf[k].extend(d)           # keep what is already plotted
 
+    def _ac_n(self) -> int:
+        w = self.ac_win.value() if hasattr(self, "ac_win") else 5.0
+        return max(3, int(self.rate * w))
+
+    def _ac_reset(self, history: bool = False):
+        """Pulse view filters. history: refill them from the plotted data (window changed)."""
+        n = self._ac_n()
+        self.ac = {}
+        for ln in LANES:
+            if history:
+                f = PastAverage(n)
+                ac = [f.push(v) for v in self.buf[ln]]
+                self.buf[f"{ln}_ac"].clear()
+                self.buf[f"{ln}_ac"].extend(ac)
+                self.ac[ln] = f
+            else:
+                self.ac[ln] = PastAverage(n)
+
     def _ingest(self, s):
         if s["t_us"] == 0:                  # first one after a start (older firmware): no valid time
             return
@@ -154,7 +176,9 @@ class MainWindow(QtWidgets.QMainWindow):
         b = self.buf
         b["t"].append(s["t_us"] / 1e6)
         for ln in LANES:
-            b[ln].append(s["p" + ln] / kp)
+            v = s["p" + ln] / kp
+            b[ln].append(v)
+            b[f"{ln}_ac"].append(self.ac[ln].push(v))
         for br in BRANCHES:
             for r in "sp":
                 for a in "xyz":
@@ -297,6 +321,10 @@ class MainWindow(QtWidgets.QMainWindow):
         for r, b in enumerate(BRANCHES):
             lbl = QtWidgets.QLabel(f"{b}: -")
             lbl.setMinimumWidth(60)
+            lbl.setToolTip("cord: how far the motor has wound the cord (spool angle sensor)\n"
+                           "arm: where the arm really is (arm sensor)\n"
+                           "0 mm = top, positive = towards the wrist. Both should be nearly equal:\n"
+                           "cord smaller = loose cord (Rewind), cord larger = the arm does not follow")
             self.c_lbl[b] = lbl
             grid.addWidget(lbl, 2 * r, 0, 1, 5)
             pos = QtWidgets.QDoubleSpinBox(minimum=0, maximum=8, value=1.0, singleStep=0.1, decimals=2, suffix=" mm")
@@ -319,6 +347,9 @@ class MainWindow(QtWidgets.QMainWindow):
                                                 toolTip="Brake this motor where it is and end its control"))
             row.addWidget(QtWidgets.QPushButton("Clear", clicked=lambda _=0, b=b: self.cmd(f"ctrl {b} clear"),
                                                 toolTip="Clear the faults of this branch (needed after a breakaway)"))
+            row.addWidget(QtWidgets.QPushButton("Rewind", clicked=lambda _=0, b=b: self.move(f"ctrl {b} rewind"),
+                                                toolTip="Loose cord: wind it until it is taut, then clear the faults. "
+                                                        "Check first that the cord is still on the spool"))
             grid.addLayout(row, 2 * r + 1, 4)
         btn_all = QtWidgets.QPushButton("STOP ALL", clicked=lambda: self.cmd("ctrl all idle"))
         btn_all.setToolTip("Brakes the 3 motors where they are and ends the control. The arms are not lifted: "
@@ -328,10 +359,24 @@ class MainWindow(QtWidgets.QMainWindow):
         row = QtWidgets.QHBoxLayout()
         row.addWidget(QtWidgets.QPushButton("Park arms", clicked=lambda: self.cmd("ctrl park", timeout=12),
                                             toolTip="All calibrated arms to the top, then brake"))
+        row.addWidget(QtWidgets.QPushButton("Waving", clicked=lambda: self.move("ctrl wave"),
+                                            toolTip="The calibrated arms go down and up like a wave (sine, 120° between "
+                                                    "branches, 3 mm, 4 s per cycle) until Park arms or STOP ALL"))
         grid.addLayout(row, 6, 2, 1, 2)
         self.chk_guard = QtWidgets.QCheckBox("Guards", checked=True,
                                              toggled=lambda on: self.cmd(f"ctrl guard {'on' if on else 'off'}"))
         grid.addWidget(self.chk_guard, 6, 4)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QLabel("Pressure limit"))
+        self.c_pmax = QtWidgets.QDoubleSpinBox(minimum=10, maximum=3000, value=1000, singleStep=50, decimals=0,
+                                               suffix=" hPa", keyboardTracking=False)
+        self.c_pmax.setToolTip("Mean pressure of a branch at which its arm backs off (and shows 'too much pressure'). "
+                               "Same pressure as the plots (minus the stored zero); without a zero, above the pressure "
+                               "when the stream started. Set in the device until it restarts")
+        self.c_pmax.valueChanged.connect(lambda v: self.cmd(f"ctrl set pmax {v:.0f}"))
+        row.addWidget(self.c_pmax)
+        row.addStretch(1)
+        grid.addLayout(row, 7, 0, 1, 5)
         return g
 
     def _motor_box(self):
@@ -378,25 +423,36 @@ class MainWindow(QtWidgets.QMainWindow):
         w = QtWidgets.QWidget()
         v = QtWidgets.QVBoxLayout(w)
         row = QtWidgets.QHBoxLayout()
-        self.chk_ac = QtWidgets.QCheckBox("Pulse view: remove DC, centered moving average over")
+        self.chk_ac = QtWidgets.QCheckBox("Pulse view: remove DC, average of the last")
+        self.chk_ac.setToolTip("Each sample minus the mean of the samples before it: only the past is used, so what "
+                               "is already drawn never changes. The DC value is in each plot's title")
         self.ac_win = QtWidgets.QDoubleSpinBox(minimum=0.5, maximum=20, value=5.0, singleStep=0.5,
                                                decimals=1, suffix=" s")
         self.ac_win.setToolTip("Also used for the pulse matrix. Several beats: the pulse shape is kept, "
                                "only slow drift (hold-down, breathing) is removed")
+        self.ac_win.valueChanged.connect(lambda _: self._ac_reset(history=True))
         row.addWidget(self.chk_ac)
         row.addWidget(self.ac_win)
         row.addStretch(1)
         v.addLayout(row)
         gl = pg.GraphicsLayoutWidget()
         v.addWidget(gl)
-        self.p_curves = {}
+        # one plot per sensor (own vertical scale): rows = branches, columns = position 1..3
+        self.p_curves, self.p_plots, self.p_title_t = {}, {}, 0.0
+        first = None
         for r, b in enumerate(BRANCHES):
-            p = live_plot(gl, row=r, col=0, title=f"Branch {b}")
-            p.setLabel("left", "hPa")
-            p.addLegend(offset=(5, 5))
-            p.showGrid(x=True, y=True, alpha=0.3)
             for i in range(3):
-                self.p_curves[f"{b}{i + 1}"] = p.plot(pen=pg.mkPen(PEN[i], width=1), name=f"{b}{i + 1}")
+                ln = f"{b}{i + 1}"
+                p = live_plot(gl, row=r, col=i, title=ln)
+                if i == 0:
+                    p.setLabel("left", "hPa")
+                p.showGrid(x=True, y=True, alpha=0.3)
+                if first is None:
+                    first = p
+                else:
+                    p.setXLink(first)
+                self.p_plots[ln] = p
+                self.p_curves[ln] = p.plot(pen=pg.mkPen(PEN[i], width=1))
         # Pressure zero: stored per sensor in the device (NVS) and subtracted by the firmware.
         row = QtWidgets.QHBoxLayout()
         row.addWidget(QtWidgets.QPushButton(
@@ -494,10 +550,10 @@ class MainWindow(QtWidgets.QMainWindow):
         gl = pg.GraphicsLayoutWidget()
         self.k_curves = {}
         for r, b in enumerate(BRANCHES):
-            p = live_plot(gl, row=r, col=0, title=f"{b}: cord from shaft / platform position (mm)")
+            p = live_plot(gl, row=r, col=0, title=f"{b}: cord wound / arm position (mm)")
             p.addLegend(offset=(5, 5))
-            self.k_curves[f"{b}_xs"] = p.plot(pen=pg.mkPen(PEN[0], width=1), name="x_shaft")
-            self.k_curves[f"{b}_xp"] = p.plot(pen=pg.mkPen(PEN[1], width=1), name="x_plat")
+            self.k_curves[f"{b}_xs"] = p.plot(pen=pg.mkPen(PEN[0], width=1), name="cord")
+            self.k_curves[f"{b}_xp"] = p.plot(pen=pg.mkPen(PEN[1], width=1), name="arm")
             q = live_plot(gl, row=r, col=1, title=f"{b}: duty (%)")
             self.k_curves[f"{b}_duty"] = q.plot(pen=PEN[2])
             m = live_plot(gl, row=r, col=2, title=f"{b}: mean pressure (hPa)")
@@ -834,6 +890,11 @@ class MainWindow(QtWidgets.QMainWindow):
         put("wifi list", lambda r: h.__setitem__("wifi", int(r.kv()["n"])))
 
     def _show_health(self):
+        pm = self.health.get("params", {}).get("pmax")
+        if pm:
+            self.c_pmax.blockSignals(True)
+            self.c_pmax.setValue(float(pm))
+            self.c_pmax.blockSignals(False)
         n = len(missing(self.health))
         ok = known(self.health)
         self.btn_status.setText("Device status" + ("" if not ok else f"  ⚠ {n} missing" if n else "  ✔"))
@@ -934,20 +995,21 @@ class MainWindow(QtWidgets.QMainWindow):
         t = np.fromiter(b["t"], float)
         t = t - t[-1]
         tab = self.tabs.currentIndex()
-        ac_n = max(3, int(self.rate * self.ac_win.value()))
         if tab == 0:
+            ac = self.chk_ac.isChecked()
             for ln, c in self.p_curves.items():
-                y = np.fromiter(b[ln], float)
-                if self.chk_ac.isChecked():
-                    y = moving_avg_remove(y, ac_n)
-                c.setData(t, y)
+                c.setData(t, np.fromiter(b[f"{ln}_ac" if ac else ln], float))
+            now = time.monotonic()
+            if now - self.p_title_t > 0.5:          # titles: the DC, also in the pulse view
+                self.p_title_t = now
+                for ln, p in self.p_plots.items():
+                    p.setTitle(f"{ln}   DC {b[ln][-1]:.1f} hPa")
         elif tab == 1:
             n3 = int(3 * self.rate)
             amps = {}
             for ln in LANES:
-                y = np.fromiter(b[ln], float)[-max(n3, ac_n):]
-                ac = moving_avg_remove(y, ac_n)[-n3:]
-                amps[ln] = (np.ptp(ac) * 100 if len(ac) else 0.0, y[-1] if len(y) else 0.0)  # Pa, hPa
+                ac = np.fromiter(b[f"{ln}_ac"], float)[-n3:]
+                amps[ln] = (np.ptp(ac) * 100 if len(ac) else 0.0, b[ln][-1] if b[ln] else 0.0)  # Pa, hPa
             top = max(a for a, _ in amps.values()) or 1.0
             for ci, br in enumerate(BRANCHES):
                 for ri in range(3):
@@ -970,9 +1032,9 @@ class MainWindow(QtWidgets.QMainWindow):
             mode, fault = self.ctrl_state[br]
             xs = b[f"{br}_xs"][-1] if b[f"{br}_xs"] else np.nan
             xp = b[f"{br}_xp"][-1] if b[f"{br}_xp"] else np.nan
-            txt = f"{br}: {MODES.get(mode, mode)}  xs {xs:.2f}  xp {xp:.2f}  diff {xp - xs:+.2f} mm"
+            txt = f"{br}: {MODES.get(mode, mode)}   cord {xs:.2f}   arm {xp:.2f} mm"
             if fault:
-                txt += "  FAULT " + ",".join(n for i, n in enumerate(FAULTS) if fault & (1 << i))
+                txt += "   " + ", ".join(FAULT_TEXT[n].upper() for i, n in enumerate(FAULTS) if fault & (1 << i))
             self.c_lbl[br].setText(txt)
             self.c_lbl[br].setStyleSheet("color: #c00" if fault else "")
 
@@ -1102,7 +1164,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.shaft_cal, path = calrun.load_latest(b, "shaft")
         self.shaft_path = path
         self.cp_shaft_lbl.setText(f"shaft calibration: {path}" if path else
-                                  "shaft calibration: none (platform run will use the on-chip angle)")
+                                  "shaft calibration: NO FILE on this PC (needed for the platform run)")
 
     @staticmethod
     def _hbox(*ws):
@@ -1164,7 +1226,14 @@ class MainWindow(QtWidgets.QMainWindow):
     def _cal_run_platform(self):
         b = self.cal_branch.currentText()
         sign = {"+": 1, "-": -1}[self.cp_sign.currentText()]
+        self._cal_load_shaft(b)             # the files may have changed since the branch was chosen
         d, sc = self.cp_duty.value(), self.shaft_cal
+        if not sc:
+            QtWidgets.QMessageBox.warning(
+                self, "Platform calibration", f"There is no shaft calibration file of branch {b} on this PC, and the "
+                f"platform run needs it.\n\nPut {b}_shaft_*.json back in\n{os.path.normpath(calrun.CALIB_DIR)}\n"
+                "or run the shaft calibration again (cord removed).\n\nThe calibration stored in the device is not affected.")
+            return
         sf = os.path.basename(self.shaft_path) if getattr(self, "shaft_path", None) else None
 
         def fn(run):

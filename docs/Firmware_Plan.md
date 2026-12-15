@@ -126,30 +126,33 @@ whether the shaft angle moves (stray field from the protection magnets).
 ## 6. Control and safety (`ctrl.c`, 200 Hz)
 
 Estimates per branch: `x_shaft` (cord position from the calibrated shaft angle, unwrapped;
-the stroke < 1 turn picks the right turn at boot), `x_plat` (from the platform table,
-extrapolation limited to ±1 mm), `p_dc` (mean of the 3 sensors relative to a baseline
-captured at start / `ctrl zero`, low-passed τ = 0.3 s).
+the turn nearest to `x_plat` is taken when sampling starts), `x_plat` (from the platform table,
+extrapolation limited to ±1 mm), `p_dc` (mean of the 3 sensors, low-passed τ = 0.3 s: the zeroed
+pressure when a pressure zero is stored, the same as the host plots; without one, relative to a
+baseline captured at start / `ctrl zero`). In `press`/`force` the moving target stays within
+0.3 mm of the cord position, so a blocked arm does not wind it up.
 
 | Mode | Behavior |
 |------|----------|
 | `idle` | control does not drive the motor; manual jogs allowed |
 | `pos <mm>` | P control on `x_shaft` with friction offset, duty limit and slew |
 | `press <hPa>` | moves the position target at a rate ∝ pressure error (max `vmax`) |
-| `retension` (auto) | slack detected → wind until shaft and platform agree, then resume |
-| `relief` (auto) | pressure > `pmax` or force > `fmax` → release until 85 %, then idle |
+| `retension` (auto) | slack detected → wind until shaft and platform agree, then resume. The duty rises from `retension` to `dmax` while the shaft does not turn; still stalled there → idle. `ctrl <b> rewind` does the same on demand for any length of loose cord (up to 90 %), then idles and clears the faults |
+| `relief` (auto) | pressure > `pmax` or force > `fmax` → release until 85 % or the top (`x_shaft` = 0), then idle |
+| `wave` | `ctrl wave [<mm> [<s>]]`: every calibrated branch follows a sine from the top to `mm` (default 3, limited to its travel) with period `s` (default 4), 120° between branches, fading in over the first cycle; runs until `ctrl park`, `ctrl all idle` or another command |
 | `force <N>` | like `press`, on the calibrated force estimate (`kforce`, `fmax`) |
 
 Guards (+ = cord wound / platform toward the wrist):
 
 | Guard | Signature | Action |
 |-------|-----------|--------|
-| slack | `x_plat − x_shaft > slack` (0.3 mm) | `retension` |
+| slack | `x_plat − x_shaft > slack` (0.3 mm, above the offset when the move started) | `retension`, then the same target again. While releasing, the release pauses at half of it until the arm (lifted by the return magnets) catches up |
 | breakaway | `x_shaft − x_plat > brk` (1.0 mm) | brake, latch (refuse motion until `ctrl <b> clear`) |
-| overload | `p_dc > pmax` (300 hPa) or force > `fmax` (8 N) | `relief` (or brake if uncalibrated) |
+| overload | `p_dc > pmax` (1000 hPa) or force > `fmax` (8 N) | `relief` (or brake if uncalibrated) |
 | stall | duty ≥ 25 % and < 0.5° in 100 ms for 400 ms | back off 300 ms, flag |
 | stroke | `x_shaft > travel + 0.2 mm` while winding | stop winding, flag |
 | link lost | host program closed or silent for 5 s (WiFi, USB) | arms parked at the top |
-| watchdog | `ctrl wdt <ms>` without `ping`/`ctrl` | branches in pos/press go to 0 mm |
+| watchdog | `ctrl wdt <ms>` without `ping`/`ctrl` | branches under control go to 0 mm |
 
 **Force.** Estimated from the pressure DC or from the cord stretch `x_shaft − x_plat`.
 Both tables come from the scale calibration (see [Measurement.md](Measurement.md)).
@@ -164,7 +167,7 @@ must sit above the real cord/structure stretch at maximum force, so watch
 `x_plat − x_shaft` in the GUI Control tab while pressing.
 
 Verified on the PC: `Tools/tests/host` compiles the unmodified `ctrl.c` against stubs and
-runs 15 closed-loop scenarios against a plant model. The calibration comes from the real
+runs the closed-loop scenarios against a plant model. The calibration comes from the real
 Python pipeline (`tests/gen_cal_cmds.py`). Scenarios: position, release, pressure on skin,
 slack/re-tension, breakaway latch, overpressure relief, stall at an early stop without a
 false breakaway, force control from pressure and from stretch (with a scale-style

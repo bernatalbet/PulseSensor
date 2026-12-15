@@ -14,6 +14,9 @@
 #include <stdlib.h>
 
 int64_t g_now_us;
+static double g_finger;         /* extra pressure on the sensors, hPa */
+static int g_jam;               /* the motor does not turn */
+static double g_xp_off;         /* arm sensor offset, mm (seen near the bottom on B: +0.3) */
 static int32_t g_zero;          /* stored pressure zero, LSB */
 
 /* ---------------------------------------------------------------- stubs */
@@ -83,10 +86,13 @@ static void plant_solve(void)
     P.F_skin = (P.skin && x > P.xs) ? P.ks * (x - P.xs) : 0;
 }
 
+static double g_stiction;       /* duty below which the motor does not turn */
+static double g_vup;            /* > 0: the arm rises at most this fast (mm/s), the cord goes loose */
 static void plant_step(double dt)
 {
+    static double arm_prev;
     plant_solve();
-    double d = g_duty[0];
+    double d = g_jam || fabs(g_duty[0]) < g_stiction ? 0 : g_duty[0];
     if (d != 0) {
         double w = W_FREE * d;
         if (TS * d > 0) {                           /* winding against the cord force */
@@ -96,6 +102,11 @@ static void plant_step(double dt)
         P.th += MDIR * w * dt;
     }
     plant_solve();
+    if (g_vup > 0 && arm_prev - P.x_arm > g_vup * dt) {
+        P.x_arm = arm_prev - g_vup * dt;
+        P.F = P.F_skin = 0;
+    }
+    arm_prev = P.x_arm;
 }
 
 static double nrm(void) { return ((rand() / (double)RAND_MAX) - 0.5) * 2.0; }
@@ -105,7 +116,7 @@ static void make_sample(sense_sample_t *s)
     memset(s, 0, sizeof(*s));
     const double t = g_now_us / 1e6;
     /* pressure: skin force -> 20 hPa/N, plus a 1.2 Hz pulse */
-    double p_rel = 20.0 * P.F_skin + 2.0 * sin(2 * M_PI * 1.2 * t);
+    double p_rel = g_finger + 20.0 * P.F_skin + 2.0 * sin(2 * M_PI * 1.2 * t);
     for (int l = 0; l < 9; l++) {
         double pr = (l < 3) ? p_rel : 0;
         s->p_abs[l] = (int32_t)((1013.0 + pr + 0.05 * nrm()) * 2048.0);
@@ -116,7 +127,7 @@ static void make_sample(sense_sample_t *s)
     double ph = th + 0.2 * sin(2 * th) + 0.08 * cos(3 * th);
     double u = 12 * cos(ph), w = 5 * sin(ph);
     double sx = 30 + u * cos(0.6) - w * sin(0.6), sz = -8 + u * sin(0.6) + w * cos(0.6);
-    double x = P.x_arm;
+    double x = P.x_arm + g_xp_off;
     double B[3] = {14 - 1.6 * x, -1 + 0.2 * x, -38 + 5.0 * x};   /* = sim_device._pv: strongest at the top */
     const double kb = 133.0 / 32768.0;
     for (int b = 0; b < 3; b++) {
@@ -299,7 +310,7 @@ int main(int argc, char **argv)
     check("pressure zero does not disturb the control", fabs(s.p_dc - 80) < 6 && s.fault == 0 && s.mode == CTRL_PRESS,
           "p_dc=%.1f xs=%.3f fault=0x%02x", s.p_dc, s.x_shaft, s.fault);
 
-    /* slack: arm held down while releasing */
+    /* arm held down while releasing: the release waits for it, the cord does not go loose */
     ctrl_idle(0);
     run(0.2);
     P.skin = 0;
@@ -307,10 +318,62 @@ int main(int argc, char **argv)
     ctrl_pos(0, 0.5f);
     run(4.0);
     s = st();
-    check("slack detected and re-tensioned", (s.fault & CF_SLACK) && fabs(s.x_plat - s.x_shaft) < 0.3 &&
-          s.mode != CTRL_RETENSION,
+    check("release waits for a held arm", !(s.fault & CF_SLACK) && s.x_plat - s.x_shaft < 0.3 && s.mode == CTRL_POS,
           "fault=0x%02x mode=%s xs=%.3f xp=%.3f hold=%.2f", s.fault, ctrl_mode_name(s.mode), s.x_shaft, s.x_plat, P.hold);
     P.hold = -1;
+    run(4.0);
+    s = st();
+    check("arm let go: the release goes on to the target", fabs(s.x_shaft - 0.5) < 0.1 && s.fault == 0,
+          "xs=%.3f fault=0x%02x", s.x_shaft, s.fault);
+
+    /* arm pushed down 0.6 mm while holding a position: re-tension, then back to the target */
+    ctrl_pos(0, 2.0f);
+    run(4.0);
+    P.hold = P.x_arm + 0.6;
+    run(3.0);
+    s = st();
+    check("slack detected and re-tensioned", (s.fault & CF_SLACK) && fabs(s.x_plat - s.x_shaft) < 0.3 &&
+          s.mode == CTRL_POS, "fault=0x%02x mode=%s xs=%.3f xp=%.3f hold=%.2f", s.fault, ctrl_mode_name(s.mode),
+          s.x_shaft, s.x_plat, P.hold);
+    P.hold = -1;
+    run(4.0);
+    s = st();
+    check("pushed arm let go: back to the target", fabs(s.x_shaft - 2.0) < 0.1 && s.x_target == 2.0f,
+          "xs=%.3f target=%.2f", s.x_shaft, s.x_target);
+    ctrl_clear(0);
+
+    /* the arm rises slower than the motor releases (seen on B, C: target lost, arm stuck down) */
+    ctrl_pos(0, 4.5f);
+    run(5.0);
+    g_vup = 1.5;
+    ctrl_pos(0, 1.0f);
+    double gap = 0;
+    for (int k = 0; k < 1000; k++) {
+        run(0.005);
+        gap = fmax(gap, st().x_plat - st().x_shaft);
+    }
+    s = st();
+    check("slow arm: release paced, reaches the target", fabs(s.x_shaft - 1.0) < 0.1 && !(s.fault & CF_SLACK) &&
+          gap < 0.3 && s.mode == CTRL_POS, "xs=%.3f xp=%.3f max gap=%.2f fault=0x%02x mode=%s", s.x_shaft, s.x_plat,
+          gap, s.fault, ctrl_mode_name(s.mode));
+    g_vup = 0;
+    ctrl_clear(0);
+
+    /* resting at the bottom with the arm sensor reading 0.33 mm beyond the cord (B, 15 Dec):
+     * a move up must not be paused for ever */
+    ctrl_pos(0, 4.5f);
+    run(4.0);
+    ctrl_idle(0);
+    g_xp_off = 0.33;
+    run(0.5);
+    ctrl_clear(0);
+    ctrl_pos(0, 1.0f);
+    run(4.0);
+    s = st();
+    check("arm sensor offset at the bottom: still moves up", fabs(s.x_shaft - 1.0) < 0.1 && s.mode == CTRL_POS,
+          "xs=%.3f xp=%.3f mode=%s fault=0x%02x", s.x_shaft, s.x_plat, ctrl_mode_name(s.mode), s.fault);
+    g_xp_off = 0;
+    run(1.0);
     ctrl_clear(0);
 
     /* slack seen by an IDLE branch (e.g. a wrong calibration): report only, never drive */
@@ -350,7 +413,7 @@ int main(int argc, char **argv)
     s = st();
     check("overpressure -> relief", (s.fault & CF_OVERPRESS) && s.p_dc < 100 && s.mode == CTRL_IDLE,
           "fault=0x%02x p_dc=%.1f mode=%s arm=%.2f", s.fault, s.p_dc, ctrl_mode_name(s.mode), P.x_arm);
-    ctrl_param_set("pmax", 300);
+    ctrl_param_set("pmax", 1000);
     ctrl_clear(0);
 
     /* stall at a mechanical stop short of the calibrated travel; cord stretch must not look like breakaway */
@@ -361,6 +424,105 @@ int main(int argc, char **argv)
     s = st();
     check("stall at an early stop, no false breakaway", (s.fault & CF_STALL) && !(s.fault & CF_BREAKAWAY),
           "fault=0x%02x xs=%.3f xp=%.3f F=%.1fN", s.fault, s.x_shaft, s.x_plat, P.F);
+
+    /* ---- waving: B and C borrow the calibration (and see the sensors) of A ---- */
+    P.x_stop = 6.4;
+    ctrl_clear(0);
+    ctrl_pos(0, 2.0f);
+    run(4.0);
+    ctrl_clear(0);
+    check("wave: bad arguments refused", ctrl_wave(NAN, 4) == ESP_ERR_INVALID_ARG &&
+          ctrl_wave(3, 0.1f) == ESP_ERR_INVALID_ARG && st().mode == CTRL_POS, "");
+    s_cal[1] = s_cal[2] = s_cal[0];
+    ctrl_wave(3.0f, 4.0f);
+    double jump = 0, prev = P.x_arm, sum_err = 0, lag = 0, lo = 9, hi = -9;
+    for (int k = 0; k < 4000; k++) {            /* 20 s */
+        run(0.005);
+        jump = fmax(jump, fabs(s_br[0].x_target - prev));
+        prev = s_br[0].x_target;
+        if (k >= 800) {                         /* after the fade-in */
+            sum_err = fmax(sum_err, fabs(s_br[0].x_target + s_br[1].x_target + s_br[2].x_target - 4.5));
+            lag = fmax(lag, fabs(s_br[0].x_target - s_br[0].x_shaft));
+            lo = fmin(lo, P.x_arm);
+            hi = fmax(hi, P.x_arm);
+        }
+    }
+    s = st();
+    check("wave: follows the sine, no faults", lag < 0.4 && lo < 0.2 && hi > 2.7 && hi < 3.2 &&
+          s.fault == 0 && s.mode == CTRL_WAVE,
+          "arm %.2f..%.2f lag=%.2f fault=0x%02x mode=%s", lo, hi, lag, s.fault, ctrl_mode_name(s.mode));
+    check("wave: 120 deg apart, target without jumps", sum_err < 0.01 && jump < 0.25, "sum_err=%.4f jump=%.3f",
+          sum_err, jump);
+    ctrl_link_lost();
+    run(4.0);
+    s = st();
+    check("wave: link lost -> top", s.mode == CTRL_POS && fabs(s.x_shaft) < 0.15, "xs=%.3f", s.x_shaft);
+    s_br[1].fault = CF_BREAKAWAY;
+    check("wave: refused with a latched breakaway", ctrl_wave(3, 4) == ESP_ERR_NOT_ALLOWED && st().mode == CTRL_POS, "");
+    ctrl_all_idle();
+    memset(&s_cal[1], 0, 2 * sizeof(s_cal[0]));
+    ctrl_clear(1);
+
+    /* ---- with a stored zero the pressure is the zeroed one, also if the reference is
+     * taken while pressing (stream started with the arms down) ---- */
+    g_finger = 50;
+    ctrl_zero();
+    run(1.0);
+    s = st();
+    check("zero stored: p_dc = zeroed pressure", fabs(s.p_dc - 50) < 3, "p_dc=%.1f (expected 50)", s.p_dc);
+    g_finger = 0;
+    run(1.0);
+
+    /* ---- press beyond what the arm can reach: the target does not run away ---- */
+    P.x_stop = 3.0; P.skin = 0;
+    ctrl_press(0, 500.0f);
+    run(6.0);
+    s = st();
+    check("press unreachable: target stays near the arm", s.x_target - s.x_shaft < 0.31 && s.mode == CTRL_PRESS,
+          "target=%.2f xs=%.2f mode=%s fault=0x%02x", s.x_target, s.x_shaft, ctrl_mode_name(s.mode), s.fault);
+    ctrl_pos(0, 1.0f);
+    run(3.0);
+    s = st();
+    check("then back up at once", fabs(s.x_shaft - 1.0) < 0.1, "xs=%.2f", s.x_shaft);
+    P.x_stop = 6.4;
+    ctrl_clear(0);
+
+    /* ---- finger on the sensor: relief must stop at the top, not unwind the cord ---- */
+    ctrl_clear(0);
+    ctrl_pos(0, 1.0f);
+    run(3.0);
+    g_finger = 1200;
+    run(8.0);
+    s = st();
+    check("held overpressure: relief stops at the top", (s.fault & CF_OVERPRESS) && s.x_shaft > -0.15 &&
+          s.x_shaft < 0.1 && s.mode == CTRL_IDLE, "xs=%.3f fault=0x%02x", s.x_shaft, s.fault);
+    g_finger = 0;
+    run(3.0);
+    ctrl_clear(0);
+    check("rewind refused without loose cord", ctrl_rewind(0) == ESP_ERR_NOT_FOUND, "");
+
+    /* ---- cord 3.9 mm loose when the sampling starts (seen on C: -3.92 read as +8.65) ---- */
+    P.th = -3.9 / (2.0 * WD);
+    g_now_us += 1000000;
+    run(0.5);
+    s = st();
+    check("turn picked from the arm: loose, not breakaway", fabs(s.x_shaft + 3.9) < 0.15 &&
+          (s.fault & CF_SLACK) && !(s.fault & CF_BREAKAWAY), "xs=%.3f fault=0x%02x", s.x_shaft, s.fault);
+    g_jam = 1;
+    ctrl_rewind(0);
+    run(4.0);
+    s = st();
+    check("rewind with a blocked motor gives up", s.mode == CTRL_IDLE && (s.fault & CF_STALL) && s.duty == 0,
+          "mode=%s fault=0x%02x", ctrl_mode_name(s.mode), s.fault);
+    g_jam = 0;
+    g_stiction = 0.6;
+    ctrl_rewind(0);
+    run(10.0);
+    s = st();
+    check("rewind through 60 % friction: taut, faults clear", s.mode == CTRL_IDLE && s.fault == 0 &&
+          s.x_plat - s.x_shaft < 0.2 && s.x_shaft < 0.3, "xs=%.3f xp=%.3f mode=%s fault=0x%02x",
+          s.x_shaft, s.x_plat, ctrl_mode_name(s.mode), s.fault);
+    g_stiction = 0;
 
     /* ---- force control ---- */
     P.x_stop = 6.4;

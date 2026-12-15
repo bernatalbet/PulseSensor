@@ -18,7 +18,7 @@ PARAMS = {
     "vmax": "fastest target motion in Press / Force (mm/s)",
     "slack": "cord slack that triggers a re-tension (mm)",
     "brk": "cord stretch treated as a breakaway (mm)",
-    "pmax": "pressure guard, above the reference (hPa)",
+    "pmax": "pressure guard: zeroed pressure (hPa)",
     "relief": "duty used to release after an overload",
     "retension": "duty used to take up slack",
     "stall_duty": "stall guard: from this duty on",

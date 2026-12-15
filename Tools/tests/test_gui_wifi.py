@@ -163,6 +163,11 @@ def test_status_window_and_popups():
     wait(lambda: len(seen) == 2)
     assert seen[1].startswith("no force calibration")
 
+    next(b for b in w.findChildren(QtWidgets.QPushButton) if b.text() == "Waving").click()
+    wait(lambda: "ctrl wave" in f.lines)
+    [b for b in w.findChildren(QtWidgets.QPushButton) if b.text() == "Rewind"][2].click()
+    wait(lambda: "ctrl C rewind" in f.lines)
+
     answer("Keep streaming", seen)      # stopping with an arm down
     w.btn_stream.click()
     wait(lambda: len(seen) == 3)

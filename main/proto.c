@@ -781,11 +781,13 @@ static const char *ctrl_err(esp_err_t e)
     case ESP_ERR_NOT_ALLOWED:   return "breakaway latched: ctrl <b> clear first";
     case ESP_ERR_NOT_FINISHED:  return "pressure baseline not captured yet (stream running?)";
     case ESP_ERR_NOT_SUPPORTED: return "no force calibration (or force estimate unavailable)";
+    case ESP_ERR_NOT_FOUND:     return "no loose cord: nothing to rewind";
     default:                    return esp_err_to_name(e);
     }
 }
 
 /* ctrl | ctrl <b|all> idle|pos <mm>|press <hPa>|clear | ctrl zero | ctrl guard on|off
+ * ctrl <b> rewind | ctrl park | ctrl wave [<stroke mm> [<period s>]]
  * ctrl wdt <ms> | ctrl set <param> <value> | ctrl params */
 static void cmd_ctrl(proto_io_t *io, int argc, char **argv)
 {
@@ -803,6 +805,24 @@ static void cmd_ctrl(proto_io_t *io, int argc, char **argv)
             return;
         }
         sys_park();
+        for (int i = 0; i < NUM_BRANCHES; i++) {
+            print_ctrl(io, i);
+        }
+        OK("\n");
+        return;
+    }
+    if (!strcasecmp(argv[1], "wave")) {
+        if (!board_rail_is_on() || !sense_running()) {
+            ERR("state", "sampling must be running (stream on)");
+            return;
+        }
+        esp_err_t we = ctrl_wave(argc >= 3 ? strtof(argv[2], NULL) : CTRL_WAVE_STROKE_MM,
+                                 argc >= 4 ? strtof(argv[3], NULL) : CTRL_WAVE_PERIOD_S);
+        if (we != ESP_OK) {
+            ERR("ctrl", we == ESP_ERR_INVALID_ARG ? "wave [<stroke mm 0.2..20> [<period s 2..60>]]" :
+                        we == ESP_ERR_INVALID_STATE ? "no branch is calibrated (shaft + platform)" : ctrl_err(we));
+            return;
+        }
         for (int i = 0; i < NUM_BRANCHES; i++) {
             print_ctrl(io, i);
         }
@@ -882,6 +902,12 @@ static void cmd_ctrl(proto_io_t *io, int argc, char **argv)
             e = ctrl_idle(i);
         } else if (!strcasecmp(argv[2], "clear")) {
             ctrl_clear(i);
+        } else if (!strcasecmp(argv[2], "rewind")) {
+            if (!board_rail_is_on() || !sense_running()) {
+                ERR("state", "sampling must be running (stream on)");
+                return;
+            }
+            e = ctrl_rewind(i);
         } else if ((!strcasecmp(argv[2], "pos") || !strcasecmp(argv[2], "press") ||
                     !strcasecmp(argv[2], "force")) && argc >= 4) {
             if (!board_rail_is_on() || !sense_running()) {
@@ -1006,7 +1032,7 @@ static const cmd_t s_cmds[] = {
     {"mag",    cmd_mag,    "read 6 magnetic sensors (mT, angle)"},
     {"imu",    cmd_imu,    "read accelerometer / gyro"},
     {"sense",  cmd_sense,  "[stats [reset] | press <fs> <avg> | plane <shaft|plat> <off|xy|yz|xz> | magavg <n> | apply]"},
-    {"ctrl",   cmd_ctrl,   "[<A|B|C|all> idle|pos <mm>|press <hPa>|force <N>|clear] | park | zero | guard on|off | wdt <ms> | set <p> <v>"},
+    {"ctrl",   cmd_ctrl,   "[<A|B|C|all> idle|pos <mm>|press <hPa>|force <N>|clear|rewind] | park | wave [<mm> [<s>]] | zero | guard on|off | wdt <ms> | set <p> <v>"},
     {"cal",    cmd_cal,    "<A|B|C> show|clear|shaft ..|lut ..|plat ..|tab ..|force ..|fp ..|fs ..|commit (calibration upload)"},
     {"ping",   cmd_ping,   "host keep-alive (control watchdog)"},
     {"motor",  cmd_motor,  "[<A|B|C|all> coast|brake|<duty%> [ms]] (jog auto-brakes)"},

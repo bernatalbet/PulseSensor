@@ -30,6 +30,7 @@ typedef enum {
     CTRL_RELIEF,        /* automatic: overpressure / overload, releasing */
     CTRL_FORCE,         /* hold a force in N (needs the force calibration) */
     CTRL_PROBE,         /* calibration: drive at a fixed duty until an end condition (ctrl_probe) */
+    CTRL_WAVE,          /* follow a sine, 120 deg between branches (ctrl_wave) */
 } ctrl_mode_t;
 
 /* Probe end conditions (why the last probe stopped). */
@@ -79,6 +80,12 @@ esp_err_t ctrl_idle(int b);                 /* brake, IDLE */
 esp_err_t ctrl_pos(int b, float mm);
 esp_err_t ctrl_press(int b, float hpa);
 esp_err_t ctrl_force(int b, float newton);
+/* Waving on every fully calibrated branch: 0 (top) .. stroke_mm (limited to the travel of each
+ * branch) and back, one cycle per period_s, 120 deg between branches. Runs until another
+ * command takes the branch. All or nothing: refused if one of them has a latched breakaway. */
+#define CTRL_WAVE_STROKE_MM 3.0f
+#define CTRL_WAVE_PERIOD_S  4.0f
+esp_err_t ctrl_wave(float stroke_mm, float period_s);
 /* Calibration probe (needs the shaft calibration and sampling running; no platform
  * calibration). Drives at duty (-1..1, motor sign) and brakes, within one 80 ms window,
  * when: the shaft stalls (< 1 deg / 80 ms); until=still: the shaft turned >= 3 deg but the
@@ -91,6 +98,9 @@ esp_err_t ctrl_force(int b, float newton);
 esp_err_t ctrl_probe(int b, float duty, uint32_t max_ms, float max_deg, float b_thr_mT, probe_until_t until);
 const char *ctrl_probe_end_name(probe_end_t e);
 void      ctrl_clear(int b);                /* clear faults */
+/* Loose cord (spool unwound further than the arm is): wind until it is taut, then idle with
+ * the faults cleared. Raises the duty while the shaft does not turn; gives up on a stall. */
+esp_err_t ctrl_rewind(int b);               /* ESP_ERR_NOT_FOUND: no loose cord */
 void      ctrl_release_branch(int b);       /* manual motor command: hand the motor over */
 void      ctrl_all_idle(void);               /* hand all motors over (does not stop them) */
 void      ctrl_stop_all(void);               /* all IDLE + brake */
