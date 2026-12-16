@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """PulseSensor control panel: connection, status, sensor settings, motors,
-live plots (pressure / pulse matrix / magnetic / IMU), CSV recording, console.
+live plots (pressure / pulse / pulse matrix / magnetic / IMU), CSV recording, console.
 
     python ps_gui.py
 """
@@ -39,7 +39,57 @@ BAT_LOW_MV = 3500       # the device LED turns red here too
 ARM_DOWN_MM = 0.3       # an arm further out than this is not parked
 LOST_S = 6.0            # WiFi: no data for this long = connection lost
 PEN = ["#e6550d", "#3182bd", "#31a354"]
+PITCH_MM = 3.3                         # sensor pitch across the artery (docs/System.md)
+POS_MM = np.array([-PITCH_MM, 0.0, PITCH_MM])   # sensor 1, 2, 3 of a branch
+PULSE_WIN_S = 3.0                      # window for the pulse fit (same as the pulse matrix)
+PULSE_MIN_COH = 0.7                    # below this the 3 sensors do not see one common pulse
 pg.setConfigOptions(antialias=False)   # antialiased wide lines are Qt's slowest path
+
+
+def upstroke_ratio(p: np.ndarray) -> float:
+    """Steepest rise / steepest fall of a pulse (lightly smoothed). An arterial pulse rises much
+    faster than it falls, so > 1 = upright, < 1 = upside down."""
+    d = np.diff(np.convolve(p, np.ones(5) / 5, "valid"))
+    lo = -np.percentile(d, 1)
+    return float(np.percentile(d, 99) / lo) if lo > 0 else math.inf
+
+
+def branch_fit(ac: np.ndarray, prev_g: np.ndarray | None = None):
+    """Rank-1 fit of one branch: s_i(t) ~ g_i * p(t). The 3 sensors of a branch are 3.3 mm apart
+    across the artery, so they see the same pulse at the same time, only with a different gain
+    (how much of the artery each one sits on). The first singular vector of the 3 x N AC window
+    gives those gains. It weighs each sensor by the part of its signal that is correlated with
+    the others, so noise or a sensor that only drifts does not count as pulse.
+    A sensor can see the pulse inverted (the branch pad rocks: the artery lifts one edge, the
+    other goes down), so the sign of the fit cannot come from a majority of the sensors: it is
+    set so that the common pulse rises steeply (upstroke_ratio); when the shape does not tell
+    (motion, noise), it keeps the orientation of prev_g.
+    Returns (g, coherence): g = rms pulse per sensor (hPa, < 0 = inverted), coherence = share of
+    the AC energy that the common pulse explains (1 = one pulse only, ~1/3 = nothing common)."""
+    x = ac - ac.mean(axis=1, keepdims=True)
+    u, sv, vt = np.linalg.svd(x, full_matrices=False)
+    tot = float((sv ** 2).sum())
+    if tot <= 0 or not np.isfinite(tot):
+        return None, 0.0
+    g = u[:, 0] * sv[0] / math.sqrt(x.shape[1])
+    r = upstroke_ratio(vt[0])
+    if r > 1.2:
+        flip = False
+    elif r < 1 / 1.2:
+        flip = True
+    elif prev_g is not None:
+        flip = g @ prev_g < 0
+    else:
+        flip = g.sum() < 0
+    return (-g if flip else g), float(sv[0] ** 2 / tot)
+
+
+def vein_position(g: np.ndarray) -> float:
+    """Centroid of the pulse gains, mm (0 = middle sensor). A sensor that sees the pulse
+    inverted does not pull the result. Exact for the linear crossover seen with a bar."""
+    gp = np.clip(g, 0.0, None)
+    s = gp.sum()
+    return float(gp @ POS_MM / s) if s > 0 else math.nan
 
 
 def live_plot(gl, **kw):
@@ -107,6 +157,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cal_stop = threading.Event()
         self.cal_thread = None
         self._alloc(10.0)
+        self._pulse_reset()
         self._ac_reset()
         self.dev_widgets: list = []     # only usable with a device connected
         self.health: dict = {}          # what the device has stored (read_health)
@@ -123,7 +174,7 @@ class MainWindow(QtWidgets.QMainWindow):
         n = max(10, int(self.rate * window_s))
         keys = ["t"] + LANES + [f"{ln}_ac" for ln in LANES] + [f"{b}{r}_{a}" for b in BRANCHES for r in "sp" for a in "xyz"] \
             + [f"{b}s_ang" for b in BRANCHES] + ["ax", "ay", "az", "gx", "gy", "gz"] \
-            + [f"{b}_{k}" for b in BRANCHES for k in ("xs", "xp", "duty", "pm", "f")]
+            + [f"{b}_{k}" for b in BRANCHES for k in ("xs", "xp", "duty", "pm", "f", "pulse", "vpos")]
         self.ctrl_state = {b: (0, 0) for b in BRANCHES}           # latest (mode, fault)
         self.buf = {k: deque(maxlen=n) for k in keys}
 
@@ -131,8 +182,10 @@ class MainWindow(QtWidgets.QMainWindow):
         while self.pending:                 # still belongs to a running recording
             self._ingest(self.pending.popleft())
         self._alloc(self.win_sb.value())
+        self._pulse_reset()
         self._ac_reset()
-        for c in (c for d in (self.p_curves, self.m_curves, self.i_curves, self.k_curves) for c in d.values()):
+        for c in (c for d in (self.p_curves, self.u_curves, self.m_curves, self.i_curves, self.k_curves)
+                  for c in d.values()):
             c.setData([], [])
             c.getViewBox().enableAutoRange()
 
@@ -163,6 +216,35 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.ac[ln] = f
             else:
                 self.ac[ln] = PastAverage(n)
+        if history:                         # the branch pulse is made from the AC
+            for br in BRANCHES:
+                x = np.vstack([np.fromiter(self.buf[f"{br}{i}_ac"], float) for i in (1, 2, 3)])
+                self.buf[f"{br}_pulse"].clear()
+                self.buf[f"{br}_pulse"].extend(self.pw[br] @ x)
+
+    def _pulse_reset(self):
+        """Branch pulse fit: weights that combine the 3 AC signals into one, vein position."""
+        self.pw = {br: np.full(3, 1 / 3) for br in BRANCHES}
+        self.vpos = {br: math.nan for br in BRANCHES}
+        self.pfit = {br: (None, 0.0) for br in BRANCHES}
+        self.pfit_t = 0.0
+
+    def _pulse_fit(self):
+        """Refit each branch on the last PULSE_WIN_S. New samples use the new weights; what is
+        already drawn keeps the weights it was made with."""
+        n = int(PULSE_WIN_S * self.rate)
+        if len(self.buf["t"]) < n:
+            return
+        for br in BRANCHES:
+            ac = np.vstack([np.fromiter(self.buf[f"{br}{i}_ac"], float)[-n:] for i in (1, 2, 3)])
+            g, coh = branch_fit(ac, self.pfit[br][0])
+            self.pfit[br] = (g, coh)
+            if g is None or coh < PULSE_MIN_COH:
+                self.vpos[br] = math.nan    # keep the last weights: no common pulse to fit
+                continue
+            h = g / np.abs(g).max()         # the pulse comes out in hPa of the strongest sensor
+            self.pw[br] = h / (h @ h)       # least squares p(t) from s_i = h_i * p
+            self.vpos[br] = vein_position(g)
 
     def _ingest(self, s):
         if s["t_us"] == 0:                  # first one after a start (older firmware): no valid time
@@ -201,6 +283,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 for k in ("xs", "xp", "duty", "f"):
                     b[f"{br}_{k}"].append(np.nan)
             b[f"{br}_pm"].append(sum(s[f"p{br}{i}"] for i in (1, 2, 3)) / 3 / kp)
+            w = self.pw[br]
+            b[f"{br}_pulse"].append(w[0] * b[f"{br}1_ac"][-1] + w[1] * b[f"{br}2_ac"][-1] + w[2] * b[f"{br}3_ac"][-1])
+            b[f"{br}_vpos"].append(self.vpos[br])
         if s.flags:
             self.flagged += 1
             self.last_flags = s.flags
@@ -281,10 +366,16 @@ class MainWindow(QtWidgets.QMainWindow):
         cv.addWidget(self.lbl_hint)
         cv.addWidget(self.tabs, 1)
         self.setCentralWidget(center)
-        self.tabs.addTab(self._pressure_tab(), "Pressure")
-        self.tabs.addTab(self._matrix_tab(), "Pulse matrix")
-        self.tabs.addTab(self._mag_tab(), "Magnetic")
-        self.tabs.addTab(self._imu_tab(), "IMU")
+        self.press_w = self._pressure_tab()
+        self.tabs.addTab(self.press_w, "Pressure")
+        self.pulse_w = self._pulse_tab()
+        self.tabs.addTab(self.pulse_w, "Pulse")
+        self.mtx_w = self._matrix_tab()
+        self.tabs.addTab(self.mtx_w, "Pulse matrix")
+        self.mag_w = self._mag_tab()
+        self.tabs.addTab(self.mag_w, "Magnetic")
+        self.imu_w = self._imu_tab()
+        self.tabs.addTab(self.imu_w, "IMU")
         self.ctrl_w = self._ctrl_tab()
         self.tabs.addTab(self.ctrl_w, "Control")
         self.tabs.addTab(self._sweep_tab(), "Pulse sweep")
@@ -472,6 +563,46 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbl_zero = QtWidgets.QLabel("")
         self.lbl_zero.setWordWrap(True)
         v.addWidget(self.lbl_zero)
+        return w
+
+    def _pulse_tab(self):
+        w = QtWidgets.QWidget()
+        v = QtWidgets.QVBoxLayout(w)
+        lbl = QtWidgets.QLabel(
+            f"One pulse per branch: its 3 sensors (DC removed as in the Pressure tab) combined with the weights "
+            f"that fit them best over the last {PULSE_WIN_S:.0f} s. Vein position: centroid of the 3 pulse "
+            f"amplitudes, 0 = sensor 2, sensors 1 / 3 at ∓{PITCH_MM} mm. Not shown while the 3 sensors "
+            f"do not see one common pulse (coherence < {PULSE_MIN_COH}).")
+        lbl.setWordWrap(True)
+        v.addWidget(lbl)
+        gl = pg.GraphicsLayoutWidget()
+        v.addWidget(gl)
+        self.u_curves, self.u_plots, self.u_title_t = {}, {}, 0.0
+        first = None
+        for r, br in enumerate(BRANCHES):
+            p = live_plot(gl, row=r, col=0, title=br)
+            p.setLabel("left", "hPa")
+            p.showGrid(x=True, y=True, alpha=0.3)
+            if first is None:
+                first = p
+            else:
+                p.setXLink(first)
+            self.u_plots[br] = p
+            self.u_curves[f"{br}_pulse"] = p.plot(pen=pg.mkPen(PEN[r], width=1))
+        pp = live_plot(gl, row=0, col=1, rowspan=3, title="Vein position across each branch")
+        pp.setLabel("left", "mm  (sensor 1 → sensor 3)")
+        pp.showGrid(x=True, y=False, alpha=0.3)
+        pp.setXLink(first)
+        pp.setYRange(-1.5 * PITCH_MM, 1.5 * PITCH_MM)
+        pp.getViewBox().setMouseEnabled(y=False)
+        for i, y in enumerate(POS_MM):
+            pp.addItem(pg.InfiniteLine(pos=y, angle=0, label=f"sensor {i + 1}", labelOpts={"position": 0.05},
+                                       pen=pg.mkPen("#888", style=QtCore.Qt.PenStyle.DashLine)))
+        pp.addLegend(offset=(-10, 10))
+        for r, br in enumerate(BRANCHES):
+            self.u_curves[f"{br}_vpos"] = pp.plot(pen=pg.mkPen(PEN[r], width=2), name=br, connect="finite")
+        gl.ci.layout.setColumnStretchFactor(0, 3)
+        gl.ci.layout.setColumnStretchFactor(1, 2)
         return w
 
     def _matrix_tab(self):
@@ -994,17 +1125,36 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         t = np.fromiter(b["t"], float)
         t = t - t[-1]
-        tab = self.tabs.currentIndex()
-        if tab == 0:
+        now = time.monotonic()
+        if now - self.pfit_t > 0.25:                # cheap (3 SVDs of 3 x 600): runs on every tab
+            self.pfit_t = now
+            self._pulse_fit()
+        tab = self.tabs.currentWidget()
+        if tab is self.press_w:
             ac = self.chk_ac.isChecked()
             for ln, c in self.p_curves.items():
                 c.setData(t, np.fromiter(b[f"{ln}_ac" if ac else ln], float))
-            now = time.monotonic()
             if now - self.p_title_t > 0.5:          # titles: the DC, also in the pulse view
                 self.p_title_t = now
                 for ln, p in self.p_plots.items():
                     p.setTitle(f"{ln}   DC {b[ln][-1]:.1f} hPa")
-        elif tab == 1:
+        elif tab is self.pulse_w:
+            for k, c in self.u_curves.items():
+                c.setData(t, np.fromiter(b[k], float))
+            if now - self.u_title_t > 0.5:
+                self.u_title_t = now
+                for br, p in self.u_plots.items():
+                    g, coh = self.pfit[br]
+                    if g is None:
+                        p.setTitle(f"{br}   (waiting for {PULSE_WIN_S:.0f} s of data)")
+                        continue
+                    ga = np.abs(g).sum()            # signed: < 0 = that sensor sees the pulse inverted
+                    share = "/".join(f"{100 * x / ga:+.0f}" for x in g) if ga > 0 else "-"
+                    pos = self.vpos[br]
+                    where = f"vein {pos:+.1f} mm" if np.isfinite(pos) else "no common pulse"
+                    p.setTitle(f"{br}   {where}   coherence {coh:.2f}   sensors 1/2/3: {share} %   "
+                               f"pulse {np.ptp(list(b[f'{br}_pulse'])[-int(PULSE_WIN_S * self.rate):]) * 100:.0f} Pa p-p")
+        elif tab is self.mtx_w:
             n3 = int(3 * self.rate)
             amps = {}
             for ln in LANES:
@@ -1018,13 +1168,13 @@ class MainWindow(QtWidgets.QMainWindow):
                     it.setText(f"{a:.1f} Pa\n{dc:.1f} hPa")
                     k = a / top
                     it.setBackground(QtGui.QColor(int(255 * k), int(120 * (1 - k)), 60, 160))
-        elif tab == 2:
+        elif tab is self.mag_w:
             for k, c in self.m_curves.items():
                 c.setData(t, np.fromiter(b[k], float))
-        elif self.tabs.widget(tab) is self.ctrl_w:
+        elif tab is self.ctrl_w:
             for k, c in self.k_curves.items():
                 c.setData(t, np.fromiter(b[k], float))
-        elif tab == 3:
+        elif tab is self.imu_w:
             for k, c in self.i_curves.items():
                 c.setData(t, np.fromiter(b[k], float))
         self.lbl_flags.setText(f"flagged frames: {self.flagged}  last flags: 0x{self.last_flags:x}")
