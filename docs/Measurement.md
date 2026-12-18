@@ -46,8 +46,8 @@ the scale.
 - *Suggested breakaway threshold:* the breakaway guard must sit above the normal stretch at
   maximum force (`ctrl set brk <mm>`). Otherwise strong pressing looks like a breakaway.
 
-Upload with "Upload latest to device" (choose the force source). Then `ctrl <b> force <N>`
-holds a force.
+Upload it when the GUI asks at the end of the run (the force source is chosen in the Force
+box). Then `ctrl <b> force <N>` holds a force.
 
 **Caveat (important):** the pressure → force relation depends on the contact (area,
 curvature, stiffness). It is exact for the rubber and approximate on a wrist. The stretch

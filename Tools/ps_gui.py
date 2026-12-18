@@ -29,7 +29,8 @@ from wifi_panel import WifiPanel
 import serial.tools.list_ports
 
 LANES = [f"{b}{i}" for b in "ABC" for i in (1, 2, 3)]
-MODES = {0: "idle", 1: "pos", 2: "press", 3: "RETENSION", 4: "RELIEF", 5: "force", 6: "probe", 7: "wave"}
+MODES = {0: "idle", 1: "pos", 2: "press", 3: "RETENSION", 4: "RELIEF", 5: "force", 6: "probe", 7: "wave", 8: "UNWIND"}
+M_UNWIND, F_BREAKAWAY = 8, 0x02
 FAULTS = ["slack", "breakaway", "stall", "overpress", "nocal", "sensor", "range", "wdt"]
 FAULT_TEXT = {"slack": "loose cord", "breakaway": "arm not following the cord", "stall": "motor did not turn",
               "overpress": "too much pressure", "nocal": "not calibrated", "sensor": "sensor error",
@@ -161,6 +162,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._ac_reset()
         self.dev_widgets: list = []     # only usable with a device connected
         self.health: dict = {}          # what the device has stored (read_health)
+        self.ctrl_seen: dict = {}       # last (mode, fault) per branch, to report changes
         self._build_ui()
         self._enable_device_ui(False)
 
@@ -279,6 +281,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 fv = s.get(f"{br}_f", -32768)
                 b[f"{br}_f"].append(np.nan if fv == -32768 else fv / 100.0)
                 self.ctrl_state[br] = (s[f"{br}_mode"], s[f"{br}_fault"])
+                if self.ctrl_seen.get(br, (0, 0)) != self.ctrl_state[br]:
+                    self._ctrl_event(br, self.ctrl_seen.get(br, (0, 0)), self.ctrl_state[br])
+                    self.ctrl_seen[br] = self.ctrl_state[br]
             else:
                 for k in ("xs", "xp", "duty", "f"):
                     b[f"{br}_{k}"].append(np.nan)
@@ -408,55 +413,61 @@ class MainWindow(QtWidgets.QMainWindow):
     def _ctrl_box(self):
         g = QtWidgets.QGroupBox("Control (needs calibration + stream)")
         grid = QtWidgets.QGridLayout(g)
-        self.c_pos, self.c_press, self.c_lbl = {}, {}, {}
+        self.c_pos, self.c_press, self.c_force, self.c_lbl = {}, {}, {}, {}
+        # per branch: status line / pos + press / force / stop, clear, rewind (4 columns: narrow dock)
         for r, b in enumerate(BRANCHES):
-            lbl = QtWidgets.QLabel(f"{b}: -")
+            y = 4 * r
+            lbl = QtWidgets.QLabel(f"{b}: -", wordWrap=True)     # fault text must not widen the panel
             lbl.setMinimumWidth(60)
             lbl.setToolTip("cord: how far the motor has wound the cord (spool angle sensor)\n"
                            "arm: where the arm really is (arm sensor)\n"
                            "0 mm = top, positive = towards the wrist. Both should be nearly equal:\n"
-                           "cord smaller = loose cord (Rewind), cord larger = the arm does not follow")
+                           "cord smaller = loose cord (Rewind), cord larger = the arm does not follow\n"
+                           "(the device unwinds by itself until they agree)")
             self.c_lbl[b] = lbl
-            grid.addWidget(lbl, 2 * r, 0, 1, 5)
+            grid.addWidget(lbl, y, 0, 1, 4)
             pos = QtWidgets.QDoubleSpinBox(minimum=0, maximum=8, value=1.0, singleStep=0.1, decimals=2, suffix=" mm")
             prs = QtWidgets.QDoubleSpinBox(minimum=0, maximum=1000, value=50, singleStep=5, decimals=0, suffix=" hPa")
             frc = QtWidgets.QDoubleSpinBox(minimum=0, maximum=20, value=1.0, singleStep=0.1, decimals=2, suffix=" N")
-            self.c_pos[b], self.c_press[b] = pos, prs
-            self.c_force = getattr(self, "c_force", {})
-            self.c_force[b] = frc
-            grid.addWidget(pos, 2 * r + 1, 0)
+            self.c_pos[b], self.c_press[b], self.c_force[b] = pos, prs, frc
+            grid.addWidget(pos, y + 1, 0)
             grid.addWidget(QtWidgets.QPushButton("Pos", clicked=lambda _=0, b=b: self.move(
-                f"ctrl {b} pos {self.c_pos[b].value():.3f}")), 2 * r + 1, 1)
-            grid.addWidget(prs, 2 * r + 1, 2)
+                f"ctrl {b} pos {self.c_pos[b].value():.3f}")), y + 1, 1)
+            grid.addWidget(prs, y + 1, 2)
             grid.addWidget(QtWidgets.QPushButton("Press", clicked=lambda _=0, b=b: self.move(
-                f"ctrl {b} press {self.c_press[b].value():.1f}")), 2 * r + 1, 3)
+                f"ctrl {b} press {self.c_press[b].value():.1f}")), y + 1, 3)
+            grid.addWidget(frc, y + 2, 0)
+            grid.addWidget(QtWidgets.QPushButton("Force", clicked=lambda _=0, b=b: self.move(
+                f"ctrl {b} force {self.c_force[b].value():.2f}")), y + 2, 1)
             row = QtWidgets.QHBoxLayout()
-            row.addWidget(frc)
-            row.addWidget(QtWidgets.QPushButton("Force", clicked=lambda _=0, b=b: self.move(
-                f"ctrl {b} force {self.c_force[b].value():.2f}")))
             row.addWidget(QtWidgets.QPushButton("Stop", clicked=lambda _=0, b=b: self.cmd(f"ctrl {b} idle"),
-                                                toolTip="Brake this motor where it is and end its control"))
+                                                toolTip="Brake this motor where it is and end its control "
+                                                        "(an automatic unwind too)"))
             row.addWidget(QtWidgets.QPushButton("Clear", clicked=lambda _=0, b=b: self.cmd(f"ctrl {b} clear"),
-                                                toolTip="Clear the faults of this branch (needed after a breakaway)"))
+                                                toolTip="Clear the faults of this branch. If the arm still does not "
+                                                        "follow the cord, the device unwinds again"))
             row.addWidget(QtWidgets.QPushButton("Rewind", clicked=lambda _=0, b=b: self.move(f"ctrl {b} rewind"),
-                                                toolTip="Loose cord: wind it until it is taut, then clear the faults. "
-                                                        "Check first that the cord is still on the spool"))
-            grid.addLayout(row, 2 * r + 1, 4)
+                                                toolTip="Bring the cord and the arm back together, then clear the faults:\n"
+                                                        "loose cord: wind until it is taut (check first that it is "
+                                                        "still on the spool);\narm behind the cord (protection platform "
+                                                        "lifted): unwind until they agree.\nStops by position, not by "
+                                                        "the motor slowing down. Needs shaft + platform calibration"))
+            grid.addLayout(row, y + 3, 0, 1, 4)
+        y = 4 * len(BRANCHES)
         btn_all = QtWidgets.QPushButton("STOP ALL", clicked=lambda: self.cmd("ctrl all idle"))
         btn_all.setToolTip("Brakes the 3 motors where they are and ends the control. The arms are not lifted: "
                            "use Park arms for that")
         btn_all.setStyleSheet("QPushButton:enabled { font-weight: bold; color: #c00 }")
-        grid.addWidget(btn_all, 6, 0, 1, 2)
-        row = QtWidgets.QHBoxLayout()
-        row.addWidget(QtWidgets.QPushButton("Park arms", clicked=lambda: self.cmd("ctrl park", timeout=12),
-                                            toolTip="All calibrated arms to the top, then brake"))
-        row.addWidget(QtWidgets.QPushButton("Waving", clicked=lambda: self.move("ctrl wave"),
-                                            toolTip="The calibrated arms go down and up like a wave (sine, 120° between "
-                                                    "branches, 3 mm, 4 s per cycle) until Park arms or STOP ALL"))
-        grid.addLayout(row, 6, 2, 1, 2)
+        grid.addWidget(btn_all, y, 0, 1, 2)
+        grid.addWidget(QtWidgets.QPushButton("Park arms", clicked=lambda: self.cmd("ctrl park", timeout=12),
+                                             toolTip="All calibrated arms to the top, then brake"), y, 2, 1, 2)
+        grid.addWidget(QtWidgets.QPushButton("Waving", clicked=lambda: self.move("ctrl wave"),
+                                             toolTip="The calibrated arms go down and up like a wave (sine, 120° between "
+                                                     "branches, 3 mm, 4 s per cycle) until Park arms or STOP ALL"),
+                       y + 1, 0, 1, 2)
         self.chk_guard = QtWidgets.QCheckBox("Guards", checked=True,
                                              toggled=lambda on: self.cmd(f"ctrl guard {'on' if on else 'off'}"))
-        grid.addWidget(self.chk_guard, 6, 4)
+        grid.addWidget(self.chk_guard, y + 1, 2, 1, 2)
         row = QtWidgets.QHBoxLayout()
         row.addWidget(QtWidgets.QLabel("Pressure limit"))
         self.c_pmax = QtWidgets.QDoubleSpinBox(minimum=10, maximum=3000, value=1000, singleStep=50, decimals=0,
@@ -467,23 +478,26 @@ class MainWindow(QtWidgets.QMainWindow):
         self.c_pmax.valueChanged.connect(lambda v: self.cmd(f"ctrl set pmax {v:.0f}"))
         row.addWidget(self.c_pmax)
         row.addStretch(1)
-        grid.addLayout(row, 7, 0, 1, 5)
+        grid.addLayout(row, y + 2, 0, 1, 4)
         return g
 
     def _motor_box(self):
-        g = QtWidgets.QGroupBox("Manual motors (jog auto-brakes; takes the motor from control)")
+        g = QtWidgets.QGroupBox("Manual motors")     # a long title would set the panel's minimum width
+        g.setToolTip("Jog auto-brakes after its time. It takes the motor from the control")
         grid = QtWidgets.QGridLayout(g)
         self.m_duty, self.m_ms = {}, {}
-        for r, b in enumerate(BRANCHES):
-            grid.addWidget(QtWidgets.QLabel(b), r, 0)
+        for r, b in enumerate(BRANCHES):      # settings on one row, the buttons below them
+            grid.addWidget(QtWidgets.QLabel(b), 2 * r, 0)
             d = QtWidgets.QSpinBox(minimum=-95, maximum=95, value=30, suffix=" %")
             ms = QtWidgets.QSpinBox(minimum=10, maximum=20000, value=200, singleStep=50, suffix=" ms")
             self.m_duty[b], self.m_ms[b] = d, ms
-            grid.addWidget(d, r, 1)
-            grid.addWidget(ms, r, 2)
-            grid.addWidget(QtWidgets.QPushButton("Jog", clicked=lambda _=0, b=b: self._jog(b)), r, 3)
-            grid.addWidget(QtWidgets.QPushButton("Brake", clicked=lambda _=0, b=b: self.cmd(f"motor {b} brake")), r, 4)
-        grid.addWidget(QtWidgets.QPushButton("All coast", clicked=lambda: self.cmd("motor all coast")), 3, 0, 1, 5)
+            grid.addWidget(d, 2 * r, 1)
+            grid.addWidget(ms, 2 * r, 2)
+            grid.addWidget(QtWidgets.QPushButton("Jog", clicked=lambda _=0, b=b: self._jog(b)), 2 * r + 1, 1)
+            grid.addWidget(QtWidgets.QPushButton("Brake", clicked=lambda _=0, b=b: self.cmd(f"motor {b} brake")),
+                           2 * r + 1, 2)
+        grid.addWidget(QtWidgets.QPushButton("All coast", clicked=lambda: self.cmd("motor all coast")),
+                       2 * len(BRANCHES), 0, 1, 3)
         return g
 
     def _diag_box(self):
@@ -503,11 +517,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.bat_ref.setToolTip("Battery voltage measured with a multimeter right now")
         row.addWidget(QtWidgets.QLabel("VBAT (DMM)"))
         row.addWidget(self.bat_ref)
-        row.addWidget(QtWidgets.QPushButton("Calibrate", clicked=lambda: self.cmd(
-            f"bat cal {round(self.bat_ref.value() * 1000)}", cb=lambda r: self._diag("bat"))))
-        row.addWidget(QtWidgets.QPushButton("Reset", clicked=lambda: self.cmd(
-            "bat cal reset", cb=lambda r: self._diag("bat"))))
         grid.addLayout(row, (len(items) + 1) // 2, 0, 1, 2)
+        grid.addWidget(QtWidgets.QPushButton("Calibrate", clicked=lambda: self.cmd(
+            f"bat cal {round(self.bat_ref.value() * 1000)}", cb=lambda r: self._diag("bat"))), (len(items) + 3) // 2, 0)
+        grid.addWidget(QtWidgets.QPushButton("Reset", clicked=lambda: self.cmd(
+            "bat cal reset", cb=lambda r: self._diag("bat"))), (len(items) + 3) // 2, 1)
         return g
 
     def _pressure_tab(self):
@@ -1089,6 +1103,19 @@ class MainWindow(QtWidgets.QMainWindow):
                                   + " ".join(f"{k}={v:.3f}" for k, v in dev.zero.items())])
         self.rec_writer.writerow(dev.header)
 
+    def _ctrl_event(self, br, old, new):
+        """The automatic unwind (arm not following the cord) is reported, not only shown."""
+        if new[0] == M_UNWIND and old[0] != M_UNWIND:
+            msg = f"{br}: arm not following the cord: unwinding until cord and arm agree"
+        elif old[0] == M_UNWIND and new[0] != M_UNWIND:
+            msg = (f"{br}: unwind stopped, the arm still does not follow the cord (protection platform held up, "
+                   "or Stop). Free it, then Clear or Rewind to try again" if new[1] & F_BREAKAWAY else
+                   f"{br}: cord and arm agree again, faults cleared")
+        else:
+            return
+        self._log_line("# " + msg)
+        self.statusBar().showMessage(msg, 10000)
+
     def _poll_status(self):
         if not self.dev:
             return
@@ -1203,7 +1230,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         g1 = QtWidgets.QGroupBox("1. Shaft angle  (cord REMOVED)")
         f1 = QtWidgets.QFormLayout(g1)
-        self.cs_duty = QtWidgets.QSpinBox(minimum=10, maximum=95, value=60, suffix=" %")
+        self.cs_duty = QtWidgets.QSpinBox(minimum=10, maximum=95, value=80, suffix=" %")
         self.cs_secs = QtWidgets.QDoubleSpinBox(minimum=3, maximum=60, value=8, suffix=" s")
         self.cs_both = QtWidgets.QCheckBox("both directions", checked=True)
         f1.addRow("Duty", self.cs_duty)
@@ -1217,7 +1244,7 @@ class MainWindow(QtWidgets.QMainWindow):
         f2 = QtWidgets.QFormLayout(g2)
         f2.addRow(QtWidgets.QLabel("Start released (arm at the top), nothing under the\n"
                                    "sensor head, protection platform not lifted."))
-        self.cp_duty = QtWidgets.QSpinBox(minimum=20, maximum=60, value=40, suffix=" %")
+        self.cp_duty = QtWidgets.QSpinBox(minimum=20, maximum=60, value=60, suffix=" %")
         self.cp_duty.setToolTip("Base duty; on a friction stall the run retries with +10 % (up to +20 %)")
         self.cp_sign = QtWidgets.QComboBox()
         self.cp_sign.addItems(["-", "+"])          # rev 1: - winds the cord on all three branches
@@ -1235,7 +1262,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         g4 = QtWidgets.QGroupBox("Force  (rubber on a scale, device fixed)")
         f4 = QtWidgets.QFormLayout(g4)
-        f4.addRow(QtWidgets.QLabel("Needs shaft + platform uploaded, and the force\nscale connected. Head starts above the rubber."))
+        f4.addRow(QtWidgets.QLabel("Needs shaft + platform on the device, and the force\nscale connected. Head starts above the rubber."))
         self.cf_step = QtWidgets.QDoubleSpinBox(minimum=0.05, maximum=1.0, value=0.2, singleStep=0.05, decimals=2, suffix=" mm")
         self.cf_settle = QtWidgets.QDoubleSpinBox(minimum=1.0, maximum=30, value=3.0, suffix=" s")
         self.cf_fmax = QtWidgets.QDoubleSpinBox(minimum=0.5, maximum=30, value=6.0, decimals=1, suffix=" N")
@@ -1247,29 +1274,26 @@ class MainWindow(QtWidgets.QMainWindow):
         f4.addRow("Settle per step (rubber creep)", self.cf_settle)
         f4.addRow("Stop at force", self.cf_fmax)
         f4.addRow("Stop at pressure", self.cf_pmax)
+        self.cu_src = QtWidgets.QComboBox()
+        self.cu_src.addItems(["auto", "pressure", "stretch"])
+        self.cu_src.setToolTip("Which estimate the device uses for force control. auto = the one the run "
+                               "recommends (shown in the result)")
+        f4.addRow("Force source", self.cu_src)
         self.btn_cf = QtWidgets.QPushButton("Run force calibration", clicked=self._cal_run_force)
         f4.addRow(self.btn_cf)
         lv.addWidget(g4)
-
-        g3 = QtWidgets.QGroupBox("3. Device (a run only saves a file: upload it to use it)")
-        h3 = QtWidgets.QGridLayout(g3)
-        h3.addWidget(self._needs_dev(QtWidgets.QPushButton(
-            "Upload latest to device", clicked=self._cal_upload,
-            toolTip="Shaft + platform (+ force) of the selected branch, stored in the device NVS")), 0, 0)
-        h3.addWidget(self._needs_dev(QtWidgets.QPushButton("Show device cal", clicked=lambda: self.cmd(
-            f"cal {self.cal_branch.currentText()} show", cb=lambda r: self.cal_log.appendPlainText(
-                ("device: " if r.ok else "ERR ") + r.status)))), 0, 1)
-        h3.addWidget(QtWidgets.QLabel("Force source"), 1, 0)
-        self.cu_src = QtWidgets.QComboBox()
-        self.cu_src.addItems(["auto", "pressure", "stretch"])
-        h3.addWidget(self.cu_src, 1, 1)
-        lv.addWidget(g3)
 
         stop_row = QtWidgets.QHBoxLayout()
         self.btn_cstop = QtWidgets.QPushButton("STOP", clicked=self.cal_stop.set, enabled=False)
         self.btn_cstop.setStyleSheet("font-weight: bold; color: #c00")
         stop_row.addWidget(self.btn_cstop)
         stop_row.addWidget(QtWidgets.QPushButton("Open result...", clicked=self._cal_open))
+        self.cal_shown = None               # (kind, path) of the result on screen
+        self.btn_cup = QtWidgets.QPushButton("Upload shown", clicked=lambda: self.cal_shown and self._cal_upload(
+            *self.cal_shown), enabled=False)
+        self.btn_cup.setToolTip("Store the calibration shown on the right in the device (each run also offers "
+                                "this when it ends). To send an older file, open it first")
+        stop_row.addWidget(self.btn_cup)
         self.cal_summary = QtWidgets.QLabel("")
         self.cal_summary.setWordWrap(True)
         self.cal_summary.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -1336,6 +1360,8 @@ class MainWindow(QtWidgets.QMainWindow):
         for btn in (self.btn_cs, self.btn_cp, self.btn_sw):
             btn.setEnabled(on)
         self.btn_cf.setEnabled(on and self.scale_panel.ready())
+        if hasattr(self, "btn_cup"):
+            self.btn_cup.setEnabled(on and self.cal_shown is not None)
         self.btn_cf.setToolTip("" if self.scale_panel.ready() else "Connect the force scale first (and calibrate it)")
 
     def _cal_start(self, kind, fn):
@@ -1406,27 +1432,39 @@ class MainWindow(QtWidgets.QMainWindow):
                 res = json.load(f)
             self._cal_show(res.get("type", ""), res, path)
 
-    def _cal_upload(self):
-        if not self.dev:
+    def _cal_upload(self, kind, path):
+        """Store one calibration file in the device: only the part it holds (a platform table
+        goes with the shaft calibration it was made with). Other parts on the device are kept,
+        except that a new shaft calibration invalidates the platform table."""
+        if not self.dev or not path:
             return
-        b = self.cal_branch.currentText()
-        shaft, sp = calrun.load_latest(b, "shaft")
-        plat, pp = calrun.load_latest(b, "platform")
-        sf = plat.get("shaft_file") if plat else None
-        if sf and (not sp or os.path.basename(sp) != sf):
-            # the newest shaft wins; the platform table belongs to an older shaft calibration
-            self.cal_log.appendPlainText(f"latest platform calibration was made with {sf}, not with the latest "
-                                         "shaft calibration: uploading the shaft only; re-run the platform calibration")
-            plat, pp = None, None
-        force, fp_ = calrun.load_latest(b, "force")
-        src = {"auto": None, "pressure": 0, "stretch": 1}[self.cu_src.currentText()]
-        if not shaft and not force:
-            self.cal_log.appendPlainText(f"no calibration for {b}")
+        try:
+            with open(path, encoding="utf-8") as f:
+                res = json.load(f)
+        except (OSError, ValueError) as e:
+            self.cal_log.appendPlainText(f"upload: can't read {path}: {e}")
             return
-        if plat and plat.get("shaft_angle_source") != "calibrated":
-            self.cal_log.appendPlainText("latest platform calibration was made without a shaft calibration: "
-                                         "uploading the shaft only; re-run the platform calibration")
-            plat = None
+        b = res.get("branch", self.cal_branch.currentText())
+        shaft = plat = force = None
+        src, files = None, [path]
+        if kind == "shaft":
+            shaft = res
+        elif kind == "platform":
+            sf = res.get("shaft_file")
+            sp = os.path.join(calrun.CALIB_DIR, sf) if sf else None
+            if res.get("shaft_angle_source") != "calibrated" or not sp or not os.path.exists(sp):
+                QtWidgets.QMessageBox.warning(
+                    self, "Upload calibration", f"This platform calibration needs the shaft calibration it was made "
+                    f"with ({sf or 'none'}), and it is not on this PC.\n\nRe-run the platform calibration.")
+                return
+            with open(sp, encoding="utf-8") as f:
+                shaft = json.load(f)
+            plat, files = res, [sp, path]
+        elif kind == "force":
+            force = res
+            src = {"auto": None, "pressure": 0, "stretch": 1}[self.cu_src.currentText()]
+        else:
+            return
         dev = self.dev
 
         def work():
@@ -1436,7 +1474,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.bridge.stored.emit()
             except Exception as e:      # noqa: BLE001 - shown to the user
                 self.bridge.cal_log.emit(f"upload failed: {e}")
-        self.cal_log.appendPlainText("uploading " + " + ".join(x for x in (sp, pp if plat else None, fp_) if x))
+        self.cal_log.appendPlainText("uploading " + " + ".join(os.path.basename(x) for x in files))
         threading.Thread(target=work, daemon=True).start()
 
     def _cal_finished(self, kind, res, path):
@@ -1461,18 +1499,22 @@ class MainWindow(QtWidgets.QMainWindow):
         if kind == "shaft":
             self._cal_load_shaft(self.cal_branch.currentText())
         self._cal_show(kind, res, path)
-        if kind in ("shaft", "platform"):
-            note = ("\n\nA new shaft calibration invalidates the platform calibration on the device: "
-                    "re-run the platform calibration afterwards." if kind == "shaft" else
-                    "\n\nThis enables the control loop, the stroke limits and parking before power-down.")
-            q = QtWidgets.QMessageBox.question(
-                self, "Upload calibration",
-                f"The {kind} calibration of branch {res.get('branch', '?')} is saved to a file but not on the "
-                f"device yet.\n\nUpload it now?{note}")
-            if q == QtWidgets.QMessageBox.StandardButton.Yes:
-                self._cal_upload()
+        note = {"shaft": "\n\nA new shaft calibration invalidates the platform calibration on the device: "
+                         "re-run the platform calibration afterwards.",
+                "platform": "\n\nThis enables the control loop, the stroke limits and parking before power-down.",
+                "force": f"\n\nForce source: {self.cu_src.currentText()}. The run turned the old force calibration "
+                         "off: until you upload this one the device has none."}[kind]
+        q = QtWidgets.QMessageBox.question(
+            self, "Upload calibration",
+            f"The {kind} calibration of branch {res.get('branch', '?')} is saved to a file but not on the "
+            f"device yet.\n\nUpload it now?{note}")
+        if q == QtWidgets.QMessageBox.StandardButton.Yes and self.dev:
+            self._cal_upload(kind, path)
 
     def _cal_show(self, kind, res, path):
+        if kind in ("shaft", "platform", "force") and path:
+            self.cal_shown = (kind, path)
+            self._cal_buttons()
         def dec(a, n=3000):
             a = np.asarray(a)
             return a[:: max(1, len(a) // n)]

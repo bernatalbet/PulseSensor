@@ -8,7 +8,10 @@
  *
  * Guards (need both calibrations):
  *   slack     : x_plat - x_shaft > slack_mm  -> RETENSION (wind until they agree)
- *   breakaway : x_shaft - x_plat > brk_mm    -> brake, latch fault, IDLE
+ *   breakaway : x_shaft - x_plat > brk_mm    -> UNWIND: release the cord until shaft and
+ *               platform agree again (the protection platform can drop back onto its
+ *               magnets), then brake, IDLE, fault cleared. If it can't (still lifted,
+ *               shaft blocked): brake, fault latched, IDLE
  *   overpress : pressure DC > pmax_hpa       -> RELIEF (release) or brake
  *   stall     : duty applied, shaft not turning -> back off 300 ms, flag
  *
@@ -31,6 +34,7 @@ typedef enum {
     CTRL_FORCE,         /* hold a force in N (needs the force calibration) */
     CTRL_PROBE,         /* calibration: drive at a fixed duty until an end condition (ctrl_probe) */
     CTRL_WAVE,          /* follow a sine, 120 deg between branches (ctrl_wave) */
+    CTRL_UNWIND,        /* automatic: arm not following the cord, releasing until they agree */
 } ctrl_mode_t;
 
 /* Probe end conditions (why the last probe stopped). */
@@ -98,9 +102,11 @@ esp_err_t ctrl_wave(float stroke_mm, float period_s);
 esp_err_t ctrl_probe(int b, float duty, uint32_t max_ms, float max_deg, float b_thr_mT, probe_until_t until);
 const char *ctrl_probe_end_name(probe_end_t e);
 void      ctrl_clear(int b);                /* clear faults */
-/* Loose cord (spool unwound further than the arm is): wind until it is taut, then idle with
- * the faults cleared. Raises the duty while the shaft does not turn; gives up on a stall. */
-esp_err_t ctrl_rewind(int b);               /* ESP_ERR_NOT_FOUND: no loose cord */
+/* Bring the cord and the arm back together, then idle with the faults cleared:
+ *   loose cord (spool unwound further than the arm is): wind until it is taut;
+ *   arm behind the cord (protection platform lifted): unwind until they agree.
+ * Raises the duty while the shaft does not turn; gives up on a stall. */
+esp_err_t ctrl_rewind(int b);               /* ESP_ERR_NOT_FOUND: they already agree */
 void      ctrl_release_branch(int b);       /* manual motor command: hand the motor over */
 void      ctrl_all_idle(void);               /* hand all motors over (does not stop them) */
 void      ctrl_stop_all(void);               /* all IDLE + brake */

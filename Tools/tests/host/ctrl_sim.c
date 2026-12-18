@@ -88,6 +88,7 @@ static void plant_solve(void)
 
 static double g_stiction;       /* duty below which the motor does not turn */
 static double g_vup;            /* > 0: the arm rises at most this fast (mm/s), the cord goes loose */
+static int g_reseat;            /* a lifted protection platform drops back as the cord is released */
 static void plant_step(double dt)
 {
     static double arm_prev;
@@ -99,7 +100,12 @@ static void plant_step(double dt)
             double f = 1 - P.F / (FS * fabs(d));
             w *= f > 0 ? f : 0;
         }
+        double cord0 = WD * P.th * 2.0;
         P.th += MDIR * w * dt;
+        double rel = cord0 - WD * P.th * 2.0;
+        if (g_reseat && rel > 0) {
+            P.lift = fmax(0.0, P.lift - rel);
+        }
     }
     plant_solve();
     if (g_vup > 0 && arm_prev - P.x_arm > g_vup * dt) {
@@ -392,17 +398,93 @@ int main(int argc, char **argv)
     run(0.5);
     ctrl_clear(0);
 
-    /* breakaway */
+    /* breakaway, protection platform held up (2 mm): unwinds, gives up, stays latched */
     ctrl_pos(0, 3.0f);
     run(5.0);
     P.lift = 2.0;
     run(0.05);
     s = st();
-    check("breakaway latched within 50 ms", (s.fault & CF_BREAKAWAY) && s.mode == CTRL_IDLE,
+    check("breakaway within 50 ms -> unwind", (s.fault & CF_BREAKAWAY) && s.mode == CTRL_UNWIND,
           "fault=0x%02x mode=%s xs=%.3f xp=%.3f", s.fault, ctrl_mode_name(s.mode), s.x_shaft, s.x_plat);
-    check("motion refused while latched", ctrl_pos(0, 1.0f) == ESP_ERR_NOT_ALLOWED, "");
+    check("motion refused while latched", ctrl_pos(0, 1.0f) == ESP_ERR_NOT_ALLOWED && st().mode == CTRL_UNWIND, "");
+    run(6.0);
+    s = st();
+    check("held up: unwind gives up, latched, cord on budget", s.mode == CTRL_IDLE && (s.fault & CF_BREAKAWAY) &&
+          s.x_shaft > 0.3 && s.x_shaft < 0.75, "mode=%s fault=0x%02x xs=%.3f xp=%.3f", ctrl_mode_name(s.mode),
+          s.fault, s.x_shaft, s.x_plat);
+    double th_gave = P.th;
+    run(1.0);
+    check("held up: no retry by itself", st().mode == CTRL_IDLE && fabs(P.th - th_gave) < 1e-9, "");
     P.lift = 0;
     run(0.5);
+    ctrl_clear(0);
+
+    /* breakaway, then the platform is free: it drops back onto its magnets as the cord is given back */
+    g_reseat = 1;
+    ctrl_pos(0, 3.0f);
+    run(5.0);
+    double arm0 = P.x_arm;
+    P.lift = 2.0;
+    run(6.0);
+    s = st();
+    check("breakaway: unwound until cord and arm agree", s.mode == CTRL_IDLE && s.fault == 0 && P.lift < 0.25 &&
+          fabs(s.x_shaft - s.x_plat) < 0.25 && P.x_arm > arm0 - 2.2,
+          "mode=%s fault=0x%02x lift=%.2f xs=%.3f xp=%.3f", ctrl_mode_name(s.mode), s.fault, P.lift, s.x_shaft,
+          s.x_plat);
+    ctrl_pos(0, 3.0f);
+    run(5.0);
+    s = st();
+    check("breakaway: the arm can be pulled down again", s.mode == CTRL_POS && s.fault == 0 && P.x_arm > 2.8 &&
+          P.lift < 0.25, "arm=%.2f fault=0x%02x", P.x_arm, s.fault);
+
+    /* STOP during the unwind wins; clear resumes it */
+    P.lift = 2.0;
+    run(0.1);
+    ctrl_idle(0);
+    th_gave = P.th;
+    run(1.0);
+    s = st();
+    check("unwind: STOP holds it", s.mode == CTRL_IDLE && (s.fault & CF_BREAKAWAY) && fabs(P.th - th_gave) < 0.03,   /* one slot until the brake */
+          "mode=%s fault=0x%02x dth=%.4f rad", ctrl_mode_name(s.mode), s.fault, P.th - th_gave);
+    ctrl_clear(0);
+    run(6.0);
+    s = st();
+    check("unwind: clear resumes it", s.mode == CTRL_IDLE && s.fault == 0 && P.lift < 0.25, "mode=%s lift=%.2f",
+          ctrl_mode_name(s.mode), P.lift);
+
+    /* rewind with the arm behind the cord by less than the breakaway threshold */
+    ctrl_pos(0, 2.0f);
+    run(4.0);
+    ctrl_idle(0);
+    P.lift = 0.7;
+    run(0.5);
+    s = st();
+    check("small lift: idle, no breakaway", s.mode == CTRL_IDLE && !(s.fault & CF_BREAKAWAY), "fault=0x%02x",
+          s.fault);
+    check("rewind (unwind) accepted", ctrl_rewind(0) == ESP_OK && st().mode == CTRL_UNWIND, "");
+    run(4.0);
+    s = st();
+    check("rewind: unwound until they agree", s.mode == CTRL_IDLE && s.fault == 0 && P.lift < 0.25 &&
+          fabs(s.x_shaft - s.x_plat) < 0.25, "lift=%.2f xs=%.3f xp=%.3f", P.lift, s.x_shaft, s.x_plat);
+
+    /* fast push: the arm keeps going (3 mm in 0.2 s) after the guard tripped at 1 mm; the
+     * unwind must follow the whole mismatch, not stop at the first one + 0.5 mm */
+    ctrl_pos(0, 4.0f);
+    run(6.0);
+    for (int k = 0; k < 20; k++) {
+        P.lift += 0.15;
+        run(0.01);
+    }
+    check("fast push: unwinding", st().mode == CTRL_UNWIND, "mode=%s", ctrl_mode_name(st().mode));
+    run(6.0);
+    s = st();
+    check("fast push: unwound until cord and arm agree", s.mode == CTRL_IDLE && s.fault == 0 && P.lift < 0.25 &&
+          fabs(s.x_shaft - s.x_plat) < 0.25, "mode=%s fault=0x%02x lift=%.2f xs=%.3f xp=%.3f",
+          ctrl_mode_name(s.mode), s.fault, P.lift, s.x_shaft, s.x_plat);
+    g_reseat = 0;
+    P.lift = 0;
+    ctrl_pos(0, 0.0f);
+    run(4.0);
     ctrl_clear(0);
 
     /* overpressure */

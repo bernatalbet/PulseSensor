@@ -781,7 +781,7 @@ static const char *ctrl_err(esp_err_t e)
     case ESP_ERR_NOT_ALLOWED:   return "breakaway latched: ctrl <b> clear first";
     case ESP_ERR_NOT_FINISHED:  return "pressure baseline not captured yet (stream running?)";
     case ESP_ERR_NOT_SUPPORTED: return "no force calibration (or force estimate unavailable)";
-    case ESP_ERR_NOT_FOUND:     return "no loose cord: nothing to rewind";
+    case ESP_ERR_NOT_FOUND:     return "cord and arm already agree: nothing to rewind";
     default:                    return esp_err_to_name(e);
     }
 }

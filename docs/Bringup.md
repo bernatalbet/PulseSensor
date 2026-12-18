@@ -56,14 +56,14 @@ inputs are HIGH/HIGH (brake) and that the PWM input shows 20 kHz with its **low*
 | 1 | Calibration tab → branch A → **shaft** (cord removed) | ≥ 2 turns per direction, monotonic, residual < ~1° rms |
 | 2 | (your check) lift the protection platform by hand, motor stopped | Magnetic tab: shaft angle barely moves |
 | 3 | Cord on, arm at the **top** (least cord tension, magnets holding it up) → **platform**, tension direction **−** on rev 1 | travel ≈ 6.4 mm, monotonic ≈ 100 %. If the arm goes up instead, the run stops (`rise`) and nothing is saved |
-| 4 | **Upload latest to device**, then **Show device cal** | `shaft=1 ... platform=1` |
+| 4 | Answer **Yes** to "Upload it now?" after each run (or **Open result...** + **Upload shown**) | `uploaded A: ... shaft=1 platform=1` |
 | 4b | GUI → **Device status** | Shows what is stored per branch and what is still missing |
 | 5 | Start stream, Control → A **Pos** 1.0 / 3.0 / 0.5 mm | Control tab: x_shaft follows; x_plat agrees within ~0.1 mm |
 | 6 | Press the head with a finger while holding a position | `x_plat − x_shaft` stays below `brk` (1.0 mm) until the protection really lifts. Use it to tune `ctrl set brk` / `slack` |
-| 7 | Push the head until the protection lifts | `FAULT breakaway`, motor stops; **Clear** to continue |
+| 7 | Push the head until the protection lifts | `ARM NOT FOLLOWING THE CORD`, mode UNWIND: the cord is given back until cord and arm agree (the protection drops back on its magnets), then idle with the fault cleared. Still held up: it stops after releasing the largest mismatch seen + 0.5 mm. A fast push from far down must still re-seat it, fault latched; **Clear** or **Rewind** tries again |
 | 8 | Hold the arm down, command a release | `FAULT slack`, mode RETENSION, then it holds |
 | 9 | Rubber (Shore 10A) on a scale under the head → Calibration → **Force** | tables from pressure and from stretch, compliance mm/N, suggested `brk` |
-| 10 | Upload (choose force source), Control → **Force** 1 / 2 / 3 N on the rubber | scale reads the set force |
+| 10 | Upload when asked (force source in the Force box), Control → **Force** 1 / 2 / 3 N on the rubber | scale reads the set force |
 | 11 | On the wrist: **Zero pressure** (nothing touching), then **Pulse sweep** 0.5:0.5:5 N | amplitude curves per sensor, optimal force per branch, CSV in `Tools/sweeps/` |
 
 ## 5. Deep sleep, wake, LEDs

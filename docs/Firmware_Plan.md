@@ -97,8 +97,9 @@ inter-position timing analysis (transit time Cun→Chi ≈ 3–6 ms) has zero sk
 
 Host side: GUI **Calibration** tab → `pulsesensor/calrun.py` (procedure) and
 `pulsesensor/calib.py` (math). Results go to `Tools/calib/<branch>_<type>_<date>.json`.
-"Upload latest to device" sends `cal` commands; `cal <b> commit` validates and stores
-them in NVS.
+When a run ends the GUI offers to upload it (or **Open result...** + **Upload shown** for an
+older file): it sends `cal` commands for that part only (a platform table together with the
+shaft calibration it was made with); `cal <b> commit` validates and stores them in NVS.
 
 **Shaft (cord removed).** Constant duty, several turns, both directions, 200 Hz.
 Ellipse fit of (X, Z) → raw phase φ. The speed of each run, its offset and the
@@ -137,7 +138,8 @@ baseline captured at start / `ctrl zero`). In `press`/`force` the moving target 
 | `idle` | control does not drive the motor; manual jogs allowed |
 | `pos <mm>` | P control on `x_shaft` with friction offset, duty limit and slew |
 | `press <hPa>` | moves the position target at a rate ∝ pressure error (max `vmax`) |
-| `retension` (auto) | slack detected → wind until shaft and platform agree, then resume. The duty rises from `retension` to `dmax` while the shaft does not turn; still stalled there → idle. `ctrl <b> rewind` does the same on demand for any length of loose cord (up to 90 %), then idles and clears the faults |
+| `retension` (auto) | slack detected → wind until shaft and platform agree, then resume. The duty rises from `retension` to `dmax` while the shaft does not turn; still stalled there → idle. `ctrl <b> rewind` does the same on demand for any length of loose cord (up to 90 %), then idles and clears the faults; with the arm behind the cord it unwinds instead (as `unwind`). It stops by position (cord and arm agree), not by the motor slowing down |
+| `unwind` (auto) | breakaway → release the cord (duty `kp·mismatch + dmin`, between `relief` and `dmax`, so as fast as a position move while far away; more while the shaft does not turn) until `x_shaft − x_plat < slack/2`, so the protection platform drops back onto its magnets; then idle with the faults cleared. Gives up (idle, breakaway latched, no retry until `clear`/`rewind`/a new move) after releasing the largest mismatch seen + 0.5 mm (a fast push keeps growing it after the guard trips), below −1 mm, or on a stall. `ctrl <b> idle` / a motor command stops it the same way |
 | `relief` (auto) | pressure > `pmax` or force > `fmax` → release until 85 % or the top (`x_shaft` = 0), then idle |
 | `wave` | `ctrl wave [<mm> [<s>]]`: every calibrated branch follows a sine from the top to `mm` (default 3, limited to its travel) with period `s` (default 4), 120° between branches, fading in over the first cycle; runs until `ctrl park`, `ctrl all idle` or another command |
 | `force <N>` | like `press`, on the calibrated force estimate (`kforce`, `fmax`) |
@@ -147,7 +149,7 @@ Guards (+ = cord wound / platform toward the wrist):
 | Guard | Signature | Action |
 |-------|-----------|--------|
 | slack | `x_plat − x_shaft > slack` (0.3 mm, above the offset when the move started) | `retension`, then the same target again. While releasing, the release pauses at half of it until the arm (lifted by the return magnets) catches up |
-| breakaway | `x_shaft − x_plat > brk` (1.0 mm) | brake, latch (refuse motion until `ctrl <b> clear`) |
+| breakaway | `x_shaft − x_plat > brk` (1.0 mm) | latch (refuse motion until it clears), `unwind` until cord and arm agree; needs shaft + platform calibration like every guard |
 | overload | `p_dc > pmax` (1000 hPa) or force > `fmax` (8 N) | `relief` (or brake if uncalibrated) |
 | stall | duty ≥ 25 % and < 0.5° in 100 ms for 400 ms | back off 300 ms, flag |
 | stroke | `x_shaft > travel + 0.2 mm` while winding | stop winding, flag |

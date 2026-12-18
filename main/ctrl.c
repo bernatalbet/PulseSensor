@@ -31,6 +31,7 @@ static const char *TAG = "ctrl";
 #define MANUAL_SLACK_MM 1.0f        /* manual jogs may unwind at most this far above the top */
 #define PARK_TOL_MM     0.15f
 #define REWIND_DMAX     0.90f       /* ctrl_rewind: the cord is loose, only friction to overcome */
+#define UNWIND_EXTRA_MM 0.5f        /* unwind at most this much beyond the largest mismatch seen */
 #define RT_BOOST        0.005f      /* duty added per slot while re-tensioning and not turning */
 #define PR_N            16          /* probe window: 80 ms */
 #define PR_RISE_MT      1.0f        /* minimum |B| rise of the arm field that means "arm went up" */
@@ -78,6 +79,8 @@ typedef struct {
     float rt_x0;                    /* x_shaft when re-tensioning started */
     float rt_max, rt_dmax, rt_boost;    /* most cord to wind (mm), duty cap, duty added so far */
     float wv_x0;                    /* cord position when the waving started */
+    bool unwind_hold;               /* no automatic unwind until clear / rewind / a new move
+                                     * (it gave up, or it was stopped by the user) */
     float gap_ref;                  /* x_plat - x_shaft (>= 0) when the move started, only lowered
                                      * since: the arm sensor's offset near the bottom (up to ~0.3 mm)
                                      * must not look like slack */
@@ -255,6 +258,20 @@ static void retension_begin(br_t *r, ctrl_mode_t back, float max_mm, float dmax)
     r->rt_max = max_mm;
     r->rt_dmax = dmax;
     r->rt_boost = 0;
+}
+
+/* The arm is behind the cord (protection platform lifted): release the cord until both agree,
+ * so the platform can drop back onto its magnets. Only ever releases, never past the arm. */
+static void unwind_begin(br_t *r, float max_mm, float dmax)
+{
+    r->mode = CTRL_UNWIND;
+    r->rt_x0 = r->x_shaft;
+    r->rt_max = max_mm;
+    r->rt_dmax = dmax;
+    r->rt_boost = 0;
+    r->stall_cnt = r->cool_cnt = 0;
+    r->u = 0;
+    r->applied_valid = false;
 }
 
 /* Waving target of a branch now. Fades in from where the arm was, without a jump. */
@@ -462,9 +479,11 @@ static void control(int b, br_t *r, const cal_data_t *c, bool mag_ok, action_t *
         }
         if (-diff > s_cfg.brk) {
             r->fault |= CF_BREAKAWAY;     /* reported in telemetry (no logging in a critical section) */
-            if (r->mode != CTRL_IDLE) {
-                r->mode = CTRL_IDLE;
-                r->brake_req = true;
+            /* Whatever the branch was doing (a manual jog too): give the cord back until the arm
+             * and the cord agree. Releasing only lowers the force on the wrist. A run that gave
+             * up leaves the fault latched and the branch idle until "clear". */
+            if (r->mode != CTRL_UNWIND && !(r->mode == CTRL_IDLE && r->unwind_hold)) {
+                unwind_begin(r, -diff + UNWIND_EXTRA_MM, s_cfg.dmax);
             }
         } else if (diff > r->gap_ref + s_cfg.slack) {
             r->fault |= CF_SLACK;
@@ -477,7 +496,7 @@ static void control(int b, br_t *r, const cal_data_t *c, bool mag_ok, action_t *
     }
 
     bool over = (r->p0_ok && r->p_dc > s_cfg.pmax) || (r->have_f && r->f_est > s_cfg.fmax);
-    if (over && r->mode != CTRL_RELIEF) {
+    if (over && r->mode != CTRL_RELIEF && r->mode != CTRL_UNWIND) {   /* unwinding releases too */
         r->fault |= CF_OVERPRESS;
         if (cal_ok && r->x_shaft > 0) {     /* at the top there is nothing left to release */
             r->prev_mode = r->mode;
@@ -535,6 +554,44 @@ static void control(int b, br_t *r, const cal_data_t *c, bool mag_ok, action_t *
             }
         }
         break;
+    case CTRL_UNWIND:
+        if (r->x_shaft - r->x_plat < s_cfg.slack * 0.5f) {
+            /* cord and arm agree again: the protection platform is back on its magnets */
+            r->fault &= (uint8_t)~(CF_BREAKAWAY | CF_STALL | CF_SLACK);
+            r->mode = CTRL_IDLE;
+            r->u = 0;
+            act->act = true;
+            act->brake = true;
+            return;
+        }
+        {
+            /* The arm may still be moving away (a fast push keeps going after the guard
+             * tripped): the budget follows the largest mismatch seen, not the first one. */
+            const float mis = r->x_shaft - r->x_plat;
+            r->rt_max = fmaxf(r->rt_max, mis + UNWIND_EXTRA_MM);
+        }
+        if (r->rt_x0 - r->x_shaft > r->rt_max || r->x_shaft < -MANUAL_SLACK_MM) {
+            /* released more than the arm was ever away and it still does not follow (still
+             * held up, or the estimate is off): stop before the cord goes loose and tangles */
+            r->unwind_hold = true;
+            r->mode = CTRL_IDLE;
+            r->u = 0;
+            act->act = true;
+            act->brake = true;
+            return;
+        }
+        if (r->hist_n >= HIST_N && fabsf(r->unw - r->hist[r->hist_i]) < s_cfg.stall_deg) {
+            r->rt_boost += RT_BOOST;            /* friction: more duty while the shaft does not turn */
+        }
+        {
+            /* as fast as a position move while far away (the magnet keeps the cord taut),
+             * slowing down near the arm; the boost only ever adds friction duty */
+            const float base = clampf(s_cfg.kp * (r->x_shaft - r->x_plat) + s_cfg.dmin, s_cfg.relief,
+                                      fmaxf(s_cfg.dmax, s_cfg.relief));
+            u = -fminf(base + r->rt_boost, fmaxf(r->rt_dmax, base));
+            r->rt_boost = -u - base;
+        }
+        break;
     case CTRL_RELIEF:
         u = -s_cfg.relief;
         /* never past the top: still pressed there (e.g. by a finger), it would only unwind the cord */
@@ -586,8 +643,9 @@ static void control(int b, br_t *r, const cal_data_t *c, bool mag_ok, action_t *
     }
 
     /* stall: duty applied but the shaft does not turn */
-    const bool rt = r->mode == CTRL_RETENSION;  /* a stall only once its duty is at the cap */
-    if (fabsf(r->u) >= (rt ? fmaxf(r->rt_dmax, s_cfg.retension) - 0.01f : s_cfg.stall_duty) && r->hist_n >= HIST_N) {
+    const bool rt = r->mode == CTRL_RETENSION || r->mode == CTRL_UNWIND;  /* a stall only once its duty is at the cap */
+    const float rt_cap = fmaxf(r->rt_dmax, r->mode == CTRL_UNWIND ? s_cfg.relief : s_cfg.retension);
+    if (fabsf(r->u) >= (rt ? rt_cap - 0.01f : s_cfg.stall_duty) && r->hist_n >= HIST_N) {
         float moved = fabsf(r->unw - r->hist[r->hist_i]);   /* oldest entry = 100 ms ago */
         r->stall_cnt = moved < s_cfg.stall_deg ? r->stall_cnt + 1 : 0;
         if (r->stall_cnt * SENSE_SLOT_US / 1000 >= (int)s_cfg.stall_ms) {
@@ -595,6 +653,7 @@ static void control(int b, br_t *r, const cal_data_t *c, bool mag_ok, action_t *
             r->cool_cnt = 60;            /* 300 ms */
             r->stall_cnt = 0;
             if (rt) {                    /* can't turn it: give up instead of retrying for ever */
+                r->unwind_hold |= r->mode == CTRL_UNWIND;
                 r->mode = CTRL_IDLE;
                 r->cool_cnt = 0;
                 r->u = 0;
@@ -684,9 +743,15 @@ void ctrl_on_slot(sense_sample_t *s)
         portEXIT_CRITICAL(&s_mux);
 
         if (act.act && motor_is_enabled()) {
-            /* avoid re-sending identical commands every slot */
+            /* avoid re-sending identical commands every slot; but re-send if the motor is not
+             * doing what was sent (e.g. the timer of a jog the control took over braked it) */
             float d = act.brake ? 0.0f : act.duty;
-            if (!r->applied_valid || fabsf(d - r->applied) > 0.004f) {
+            float cur = 0;
+            motor_state_t ms = motor_get_state(b, &cur);
+            bool differs = act.brake ? ms != MOTOR_BRAKE
+                                     : (ms != MOTOR_DRIVE ||
+                                        fabsf(cur - clampf(d, -MOTOR_MAX_DUTY, MOTOR_MAX_DUTY)) > 0.004f);
+            if (!r->applied_valid || fabsf(d - r->applied) > 0.004f || differs) {
                 if (act.brake) {
                     motor_brake(b);
                 } else {
@@ -723,6 +788,7 @@ static esp_err_t set_mode(int b, ctrl_mode_t m, float target)
     br_t *r = &s_br[b];
     const cal_data_t *c = &s_cal[b];
     if (m == CTRL_IDLE) {
+        r->unwind_hold |= r->mode == CTRL_UNWIND || (r->fault & CF_BREAKAWAY);  /* STOP wins */
         r->mode = CTRL_IDLE;
         r->brake_req = true;
         r->applied_valid = false;
@@ -746,6 +812,7 @@ static esp_err_t set_mode(int b, ctrl_mode_t m, float target)
             r->x_target = r->have_xs ? clampf(r->x_shaft, 0.0f, c->travel_mm) : 0.0f;
         }
         r->gap_ref = r->have_xs && r->have_xp ? fmaxf(r->x_plat - r->x_shaft, 0.0f) : 0.0f;
+        r->unwind_hold = false;
         r->mode = m;
         r->applied_valid = false;
     }
@@ -785,6 +852,7 @@ esp_err_t ctrl_wave(float stroke_mm, float period_s)
                 r->wv_x0 = r->have_xs ? clampf(r->x_shaft, 0.0f, s_cal[b].travel_mm) : 0.0f;
                 r->x_target = r->wv_x0;
                 r->gap_ref = r->have_xs && r->have_xp ? fmaxf(r->x_plat - r->x_shaft, 0.0f) : 0.0f;
+                r->unwind_hold = false;
                 r->mode = CTRL_WAVE;
                 r->applied_valid = false;
             }
@@ -800,6 +868,7 @@ void ctrl_clear(int b)
     if (b >= 0 && b < NUM_BRANCHES) {
         portENTER_CRITICAL(&s_mux);
         s_br[b].fault = 0;
+        s_br[b].unwind_hold = false;        /* a breakaway still there unwinds again */
         portEXIT_CRITICAL(&s_mux);
     }
 }
@@ -812,18 +881,23 @@ esp_err_t ctrl_rewind(int b)
     esp_err_t err = ESP_OK;
     portENTER_CRITICAL(&s_mux);
     br_t *r = &s_br[b];
-    float loose = r->x_plat - r->x_shaft;
+    float loose = r->x_plat - r->x_shaft;       /* > 0 loose cord, < 0 arm behind the cord */
     if (!s_cal[b].shaft_ok || !s_cal[b].plat_ok || !r->have_xs || !r->have_xp) {
         err = ESP_ERR_INVALID_STATE;
-    } else if (loose < s_cfg.slack * 0.5f) {
+    } else if (fabsf(loose) < s_cfg.slack * 0.5f) {
         err = ESP_ERR_NOT_FOUND;
     } else {
         r->fault = 0;
+        r->unwind_hold = false;
         r->stall_cnt = r->cool_cnt = 0;
         r->u = 0;
         r->applied_valid = false;
         r->gap_ref = 0;
-        retension_begin(r, CTRL_IDLE, loose + 0.5f, REWIND_DMAX);
+        if (loose > 0) {
+            retension_begin(r, CTRL_IDLE, loose + 0.5f, REWIND_DMAX);
+        } else {
+            unwind_begin(r, -loose + UNWIND_EXTRA_MM, REWIND_DMAX);
+        }
     }
     portEXIT_CRITICAL(&s_mux);
     s_last_ping = esp_timer_get_time();
@@ -882,6 +956,7 @@ void ctrl_release_branch(int b)
         if (s_br[b].mode == CTRL_PROBE) {
             s_br[b].pr_end = PROBE_ABORT;
         }
+        s_br[b].unwind_hold |= s_br[b].mode == CTRL_UNWIND || (s_br[b].fault & CF_BREAKAWAY);
         s_br[b].mode = CTRL_IDLE;
         s_br[b].u = 0;
         s_br[b].applied_valid = false;
@@ -1002,7 +1077,7 @@ void ctrl_get_status(int b, ctrl_status_t *st)
 
 const char *ctrl_mode_name(ctrl_mode_t m)
 {
-    static const char *n[] = {"idle", "pos", "press", "retension", "relief", "force", "probe", "wave"};
+    static const char *n[] = {"idle", "pos", "press", "retension", "relief", "force", "probe", "wave", "unwind"};
     return (unsigned)m < sizeof(n) / sizeof(n[0]) ? n[m] : "?";
 }
 
