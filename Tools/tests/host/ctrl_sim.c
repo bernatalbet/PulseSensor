@@ -569,6 +569,29 @@ int main(int argc, char **argv)
     P.x_stop = 6.4;
     ctrl_clear(0);
 
+    /* ---- press with nothing under the head: down to the calibrated bottom (6.35 mm, the
+     * stop is right there), hold above it, never stall against the stop ---- */
+    P.x_stop = 6.3; P.skin = 0;
+    ctrl_pos(0, 5.0f);
+    run(4.0);
+    ctrl_clear(0);
+    ctrl_press(0, 500.0f);
+    double th_b = 0;
+    for (int k = 0; k < 2; k++) {
+        run(4.0);
+        if (k == 0) th_b = P.th;
+    }
+    s = st();
+    check("press, nothing to press: holds above the bottom, no stall",
+          s.mode == CTRL_PRESS && !(s.fault & CF_STALL) && (s.fault & CF_RANGE) && s.x_target < 6.16 &&
+          s.x_shaft > 6.0 && fabs(P.th - th_b) < 1e-3 && fabs(g_duty[0]) < 0.02,
+          "mode=%s fault=0x%02x target=%.2f xs=%.2f duty=%.2f", ctrl_mode_name(s.mode), s.fault, s.x_target,
+          s.x_shaft, g_duty[0]);
+    ctrl_pos(0, 1.0f);
+    run(4.0);
+    P.x_stop = 6.4;
+    ctrl_clear(0);
+
     /* ---- finger on the sensor: relief must stop at the top, not unwind the cord ---- */
     ctrl_clear(0);
     ctrl_pos(0, 1.0f);

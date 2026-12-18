@@ -34,7 +34,7 @@ M_UNWIND, F_BREAKAWAY = 8, 0x02
 FAULTS = ["slack", "breakaway", "stall", "overpress", "nocal", "sensor", "range", "wdt"]
 FAULT_TEXT = {"slack": "loose cord", "breakaway": "arm not following the cord", "stall": "motor did not turn",
               "overpress": "too much pressure", "nocal": "not calibrated", "sensor": "sensor error",
-              "range": "stroke limit", "wdt": "host silent"}
+              "range": "stroke limit / bottom reached", "wdt": "host silent"}
 BRANCHES = "ABC"
 BAT_LOW_MV = 3500       # the device LED turns red here too
 ARM_DOWN_MM = 0.3       # an arm further out than this is not parked

@@ -82,7 +82,7 @@ class StatusPanel(QtWidgets.QDialog):
         self._fit(self.tbl)
         gv.addWidget(self.tbl)
         row = QtWidgets.QHBoxLayout()
-        self.btn_cal = QtWidgets.QPushButton("Go to Calibration", clicked=self.open_calib.emit)
+        self.btn_cal = QtWidgets.QPushButton("Go to Calibration", clicked=lambda: self.open_calib.emit())
         self.btn_ref = QtWidgets.QPushButton("Refresh", clicked=main.read_health)
         row.addWidget(self.btn_cal)
         row.addWidget(self.btn_ref)

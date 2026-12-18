@@ -28,6 +28,9 @@ static const char *TAG = "ctrl";
 #define FT_MAX          16          /* force table points */
 #define DEG2RAD         ((float)M_PI / 180.0f)
 #define LIMIT_MM        0.2f        /* hard stop this far beyond the calibrated bottom */
+#define BOTTOM_MARGIN_MM 0.2f       /* targets stay this far above the calibrated bottom: the
+                                     * platform calibration ends on the mechanical stop, and a
+                                     * target there would only stall the motor against it */
 #define MANUAL_SLACK_MM 1.0f        /* manual jogs may unwind at most this far above the top */
 #define PARK_TOL_MM     0.15f
 #define REWIND_DMAX     0.90f       /* ctrl_rewind: the cord is loose, only friction to overcome */
@@ -186,6 +189,9 @@ static float wrap180(float d)
 
 static float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
+/* deepest target a branch is driven to (pos, press, force, wave) */
+static float x_bottom(const cal_data_t *c) { return fmaxf(0.0f, c->travel_mm - BOTTOM_MARGIN_MM); }
+
 static float shaft_angle_deg(const cal_data_t *c, float x, float z)
 {
     float cs = cosf(c->rot), sn = sinf(c->rot);
@@ -278,8 +284,8 @@ static void unwind_begin(br_t *r, float max_mm, float dmax)
 static float wave_target(int b, const br_t *r, const cal_data_t *c)
 {
     float ph = 2.0f * (float)M_PI * (s_wave_ph - (float)b / NUM_BRANCHES);
-    float x = 0.5f * fminf(s_wave_mm, c->travel_mm) * (1.0f - cosf(ph));
-    return clampf(r->wv_x0 + s_wave_in * (x - r->wv_x0), 0.0f, c->travel_mm);
+    float x = 0.5f * fminf(s_wave_mm, x_bottom(c)) * (1.0f - cosf(ph));
+    return clampf(r->wv_x0 + s_wave_in * (x - r->wv_x0), 0.0f, x_bottom(c));
 }
 
 /* ------------------------------------------------------------------ slot */
@@ -610,7 +616,12 @@ static void control(int b, br_t *r, const cal_data_t *c, bool mag_ok, action_t *
                                         : s_cfg.kpress * (r->p_target - r->p_dc);
         v = clampf(v, -s_cfg.vmax, s_cfg.vmax);
         /* anti-windup: the target stays near the arm (a blocked arm must not run it away) */
-        r->x_target = clampf(clampf(r->x_target + v * DT, r->x_shaft - 0.3f, r->x_shaft + 0.3f), 0.0f, c->travel_mm);
+        r->x_target = clampf(clampf(r->x_target + v * DT, r->x_shaft - 0.3f, r->x_shaft + 0.3f), 0.0f, x_bottom(c));
+        if (v > 0 && r->x_target >= x_bottom(c) && r->x_shaft > x_bottom(c) - 0.1f) {
+            /* at the bottom and still below the target pressure / force (nothing under the
+             * head): hold there and report it, never push the motor into the stop */
+            r->fault |= CF_RANGE;
+        }
     }
         __attribute__((fallthrough));
     case CTRL_WAVE:
@@ -802,14 +813,14 @@ static esp_err_t set_mode(int b, ctrl_mode_t m, float target)
         err = ESP_ERR_NOT_FINISHED;           /* baseline not captured yet */
     } else {
         if (m == CTRL_POS) {
-            r->x_target = clampf(target, 0.0f, c->travel_mm);
+            r->x_target = clampf(target, 0.0f, x_bottom(c));
         } else {
             if (m == CTRL_FORCE) {
                 r->f_target = clampf(target, 0.0f, s_cfg.fmax * 0.95f);
             } else {
                 r->p_target = clampf(target, 0.0f, s_cfg.pmax * 0.95f);
             }
-            r->x_target = r->have_xs ? clampf(r->x_shaft, 0.0f, c->travel_mm) : 0.0f;
+            r->x_target = r->have_xs ? clampf(r->x_shaft, 0.0f, x_bottom(c)) : 0.0f;
         }
         r->gap_ref = r->have_xs && r->have_xp ? fmaxf(r->x_plat - r->x_shaft, 0.0f) : 0.0f;
         r->unwind_hold = false;
@@ -849,7 +860,7 @@ esp_err_t ctrl_wave(float stroke_mm, float period_s)
         for (int b = 0; b < NUM_BRANCHES; b++) {
             br_t *r = &s_br[b];
             if (s_cal[b].shaft_ok && s_cal[b].plat_ok) {
-                r->wv_x0 = r->have_xs ? clampf(r->x_shaft, 0.0f, s_cal[b].travel_mm) : 0.0f;
+                r->wv_x0 = r->have_xs ? clampf(r->x_shaft, 0.0f, x_bottom(&s_cal[b])) : 0.0f;
                 r->x_target = r->wv_x0;
                 r->gap_ref = r->have_xs && r->have_xp ? fmaxf(r->x_plat - r->x_shaft, 0.0f) : 0.0f;
                 r->unwind_hold = false;

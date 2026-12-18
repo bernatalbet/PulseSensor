@@ -141,7 +141,7 @@ baseline captured at start / `ctrl zero`). In `press`/`force` the moving target 
 | `retension` (auto) | slack detected → wind until shaft and platform agree, then resume. The duty rises from `retension` to `dmax` while the shaft does not turn; still stalled there → idle. `ctrl <b> rewind` does the same on demand for any length of loose cord (up to 90 %), then idles and clears the faults; with the arm behind the cord it unwinds instead (as `unwind`). It stops by position (cord and arm agree), not by the motor slowing down |
 | `unwind` (auto) | breakaway → release the cord (duty `kp·mismatch + dmin`, between `relief` and `dmax`, so as fast as a position move while far away; more while the shaft does not turn) until `x_shaft − x_plat < slack/2`, so the protection platform drops back onto its magnets; then idle with the faults cleared. Gives up (idle, breakaway latched, no retry until `clear`/`rewind`/a new move) after releasing the largest mismatch seen + 0.5 mm (a fast push keeps growing it after the guard trips), below −1 mm, or on a stall. `ctrl <b> idle` / a motor command stops it the same way |
 | `relief` (auto) | pressure > `pmax` or force > `fmax` → release until 85 % or the top (`x_shaft` = 0), then idle |
-| `wave` | `ctrl wave [<mm> [<s>]]`: every calibrated branch follows a sine from the top to `mm` (default 3, limited to its travel) with period `s` (default 4), 120° between branches, fading in over the first cycle; runs until `ctrl park`, `ctrl all idle` or another command |
+| `wave` | `ctrl wave [<mm> [<s>]]`: every calibrated branch follows a sine from the top to `mm` (default 3, limited to its travel − 0.2 mm) with period `s` (default 4), 120° between branches, fading in over the first cycle; runs until `ctrl park`, `ctrl all idle` or another command |
 | `force <N>` | like `press`, on the calibrated force estimate (`kforce`, `fmax`) |
 
 Guards (+ = cord wound / platform toward the wrist):
@@ -152,6 +152,7 @@ Guards (+ = cord wound / platform toward the wrist):
 | breakaway | `x_shaft − x_plat > brk` (1.0 mm) | latch (refuse motion until it clears), `unwind` until cord and arm agree; needs shaft + platform calibration like every guard |
 | overload | `p_dc > pmax` (1000 hPa) or force > `fmax` (8 N) | `relief` (or brake if uncalibrated) |
 | stall | duty ≥ 25 % and < 0.5° in 100 ms for 400 ms | back off 300 ms, flag |
+| bottom | every target (pos, press, force, wave) is limited to `travel − 0.2 mm`: the platform calibration ends on the mechanical stop | press/force at that limit and still below target (nothing under the head): hold there, flag `range` |
 | stroke | `x_shaft > travel + 0.2 mm` while winding | stop winding, flag |
 | link lost | host program closed or silent for 5 s (WiFi, USB) | arms parked at the top |
 | watchdog | `ctrl wdt <ms>` without `ping`/`ctrl` | branches under control go to 0 mm |

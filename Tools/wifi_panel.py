@@ -35,7 +35,7 @@ class WifiPanel(QtWidgets.QDialog):
         v = QtWidgets.QVBoxLayout(self)
         self.lbl = QtWidgets.QLabel(wordWrap=True, textFormat=QtCore.Qt.TextFormat.PlainText)
         v.addWidget(self.lbl)
-        self.btn_use = QtWidgets.QPushButton("Switch this program to WiFi", clicked=self.use_wifi.emit)
+        self.btn_use = QtWidgets.QPushButton("Switch this program to WiFi", clicked=lambda: self.use_wifi.emit())
         v.addWidget(self.btn_use)
 
         row = QtWidgets.QHBoxLayout()
