@@ -333,7 +333,7 @@ def shaft_angle_deg(samples, b, kb, shaft_cal, ang_lsb) -> np.ndarray:
 
 # ------------------------------------------------------------------------------ upload
 def upload_lines(branch: str, shaft: dict | None = None, plat: dict | None = None,
-                 force: dict | None = None, force_src: int | None = None) -> list[str]:
+                 force: dict | None = None) -> list[str]:
     """Commands that load calibration parts into the device; 'commit' validates and saves
     them (parts not sent are kept, except that a new shaft invalidates the platform)."""
     b = branch
@@ -364,17 +364,13 @@ def upload_lines(branch: str, shaft: dict | None = None, plat: dict | None = Non
             pairs = " ".join(f"{m:.4f} {s:.5f}" for m, s in zip(mm[i:i + 10], sig[i:i + 10]))
             lines.append(f"cal {b} tab {i} {pairs}")
     if force:
-        fp, fs = force.get("from_pressure"), force.get("from_stretch")
-        src = force.get("recommended_src", 0) if force_src is None else force_src
-        if (src == 0 and not fp) or (src == 1 and not fs):
-            raise ValueError("no force table for the selected source")
-        lines.append(f"cal {b} force {src} {len(fp['x']) if fp else 0} {len(fs['x']) if fs else 0}")
-        for tag, tab, xf in (("fp", fp, "{:.3f}"), ("fs", fs, "{:.5f}")):
-            if not tab:
-                continue
-            for i in range(0, len(tab["x"]), 8):
-                pairs = " ".join(f"{xf.format(x)} {n:.4f}" for x, n in zip(tab["x"][i:i + 8], tab["N"][i:i + 8]))
-                lines.append(f"cal {b} {tag} {i} {pairs}")
+        fp = force.get("from_pressure")
+        if not fp:
+            raise ValueError("no pressure -> force table (too little force range in the run?)")
+        lines.append(f"cal {b} force {len(fp['x'])}")
+        for i in range(0, len(fp["x"]), 8):
+            pairs = " ".join(f"{x:.3f} {n:.4f}" for x, n in zip(fp["x"][i:i + 8], fp["N"][i:i + 8]))
+            lines.append(f"cal {b} fp {i} {pairs}")
     if not lines:
         raise ValueError("nothing to upload")
     lines.append(f"cal {b} commit")
@@ -382,9 +378,9 @@ def upload_lines(branch: str, shaft: dict | None = None, plat: dict | None = Non
 
 
 def upload(dev, branch: str, shaft: dict | None = None, plat: dict | None = None,
-           force: dict | None = None, force_src: int | None = None) -> str:
+           force: dict | None = None) -> str:
     r = None
-    for ln in upload_lines(branch, shaft, plat, force, force_src):
+    for ln in upload_lines(branch, shaft, plat, force):
         r = dev.command(ln, timeout=3.0, check=False)
         if not r.ok:
             raise RuntimeError(f"{ln.split(' ')[2]}: {r.status}")
@@ -425,8 +421,11 @@ def _run_force(self, b: str, step_mm: float, settle_s: float, avg_s: float, f_ma
     def check_fault():
         f = _ctrl_status(self.dev, b).get("fault", "-")
         if f not in ("-", ""):
-            raise RuntimeError(f"fault '{f}' during the run (breakaway with a compliant structure? "
-                               f"raise it: ctrl set brk <mm>)")
+            hint = {"breakaway": "the normal cord stretch is above the threshold: raise it, ctrl set brk <mm>",
+                    "stall": "the motor could not reach the position at the duty cap: ctrl set dmax, "
+                             "or lower the stop force"}
+            raise RuntimeError(f"fault '{f}' during the run" + "".join(
+                f" ({h})" for k, h in hint.items() if k in f.split(",")))
 
     self.cmd("ctrl zero")
     self.sleep(1.0)

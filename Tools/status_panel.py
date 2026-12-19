@@ -21,7 +21,7 @@ PARAMS = {
     "pmax": "pressure guard: zeroed pressure (hPa)",
     "relief": "duty used to release after an overload",
     "retension": "duty used to take up slack",
-    "stall_duty": "stall guard: from this duty on",
+    "stall_duty": "stall guard during relief: from this duty on (positioning: at dmax)",
     "stall_deg": "stall guard: less motion than this per 100 ms (deg)",
     "stall_ms": "stall guard: for this long (ms)",
     "kforce": "force loop gain (mm/s per N)",

@@ -13,10 +13,11 @@
  *               magnets), then brake, IDLE, fault cleared. If it can't (still lifted,
  *               shaft blocked): brake, fault latched, IDLE
  *   overpress : pressure DC > pmax_hpa       -> RELIEF (release) or brake
- *   stall     : duty applied, shaft not turning -> back off 300 ms, flag
+ *   stall     : duty at its cap (dmax while positioning), shaft not turning -> back off 300 ms, flag
  *
- * Force (N) is estimated from the pressure DC or from the cord stretch
- * (x_shaft - x_plat), both calibrated against a scale (rubber on a microscale).
+ * Force (N) is estimated from the pressure DC, calibrated against a scale (rubber on a
+ * load cell). The cord stretch x_shaft - x_plat is not a force estimate (friction in the
+ * cord path makes it ~1 N apart pressing vs releasing); it only feeds the guards above.
  */
 #pragma once
 #include <stdbool.h>
@@ -137,9 +138,9 @@ esp_err_t ctrl_cal_lut(int b, int start, const int16_t *v, int n);          /* 0
 esp_err_t ctrl_cal_plat(int b, int sign, int asign, const float axis[3], const float center[3],
                         float top_deg, float travel_mm, int n);
 esp_err_t ctrl_cal_tab(int b, int start, const float *mm, const float *sig, int n);
-esp_err_t ctrl_cal_force(int b, int src, int np, int ns);                   /* src 0 = pressure, 1 = stretch */
+esp_err_t ctrl_cal_force(int b, int np);                                   /* pressure DC table, np points */
 esp_err_t ctrl_cal_force_off(int b);                                        /* disable the force calibration */
-esp_err_t ctrl_cal_ftab(int b, bool stretch, int start, const float *x, const float *f, int n);
+esp_err_t ctrl_cal_ftab(int b, int start, const float *x, const float *f, int n);
 esp_err_t ctrl_cal_commit(int b, char *why, size_t n);
 esp_err_t ctrl_cal_clear(int b);
 int       ctrl_cal_format(int b, char *buf, size_t n);

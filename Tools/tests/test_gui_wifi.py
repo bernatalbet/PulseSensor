@@ -122,7 +122,7 @@ def answer(button, seen):
     QtCore.QTimer.singleShot(50, go)
 
 
-CAL = "OK shaft=1 platform=1 travel_mm=5.090 force={} src=pressure\n"
+CAL = "OK shaft=1 platform=1 travel_mm=5.090 force={}\n"
 CTRL = ("".join(f"{b} mode=idle fault={'stall' if b == 'B' else '-'} cal=110 xs=0.990 xp=0.905 target=1.000 p_dc=1.25 "
                 "force=~0.00 duty=0\n" for b in "ABC") + "OK guard=1 wdt_ms=0 sensing=0\n")
 

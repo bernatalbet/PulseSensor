@@ -143,7 +143,7 @@ baseline captured at start / `ctrl zero`). In `press`/`force` the moving target 
 | Mode | Behavior |
 |------|----------|
 | `idle` | control does not drive the motor; manual jogs allowed |
-| `pos <mm>` | P control on `x_shaft` with friction offset, duty limit and slew |
+| `pos <mm>` | P control on `x_shaft` with friction offset (`dmin`), duty limit (`dmax`) and slew. While the shaft is stuck short of the target (friction plus load), friction duty is added (+0.5 % per 5 ms, up to `dmax`) and kept while it moves; reset when the error changes sign. Inside the deadband it brakes and stays braked until the error leaves twice the deadband. `press`, `force` and `wave` use the same loop |
 | `press <hPa>` | moves the position target at a rate ∝ pressure error (max `vmax`) |
 | `retension` (auto) | slack detected → wind until shaft and platform agree, then resume. The duty rises from `retension` to `dmax` while the shaft does not turn; still stalled there → idle. `ctrl <b> rewind` does the same on demand for any length of loose cord (up to 90 %), then idles and clears the faults; with the arm behind the cord it unwinds instead (as `unwind`). It stops by position (cord and arm agree), not by the motor slowing down |
 | `unwind` (auto) | breakaway → release the cord (duty `kp·mismatch + dmin`, between `relief` and `dmax`, so as fast as a position move while far away; more while the shaft does not turn) until `x_shaft − x_plat < slack/2`, so the protection platform drops back onto its magnets; then idle with the faults cleared. Gives up (idle, breakaway latched, no retry until `clear`/`rewind`/a new move) after releasing the largest mismatch seen + 0.5 mm (a fast push keeps growing it after the guard trips), below −1 mm, or on a stall. `ctrl <b> idle` / a motor command stops it the same way |
@@ -158,14 +158,17 @@ Guards (+ = cord wound / platform toward the wrist):
 | slack | `x_plat − x_shaft > slack` (0.3 mm, above the offset when the move started) | `retension`, then the same target again. While releasing, the release pauses at half of it until the arm (lifted by the return magnets) catches up |
 | breakaway | `x_shaft − x_plat > brk` (1.0 mm) | latch (refuse motion until it clears), `unwind` until cord and arm agree; needs shaft + platform calibration like every guard |
 | overload | `p_dc > pmax` (1000 hPa) or force > `fmax` (8 N) | `relief` (or brake if uncalibrated) |
-| stall | duty ≥ 25 % and < 0.5° in 100 ms for 400 ms | back off 300 ms, flag |
+| stall | < 0.5° in 100 ms for 400 ms with the duty at its cap: `dmax` in `pos`/`press`/`force`/`wave`, the re-tension/unwind cap there, `stall_duty` (30 %) in `relief` | back off 300 ms, flag (re-tension/unwind: idle) |
 | bottom | every target (pos, press, force, wave) is limited to `travel − 0.2 mm`: the platform calibration ends on the mechanical stop | press/force at that limit and still below target (nothing under the head): hold there, flag `range` |
 | stroke | `x_shaft > travel + 0.2 mm` while winding | stop winding, flag |
 | link lost | host program closed or silent for 5 s (WiFi, USB) | arms parked at the top |
 | watchdog | `ctrl wdt <ms>` without `ping`/`ctrl` | branches under control go to 0 mm |
 
-**Force.** Estimated from the pressure DC or from the cord stretch `x_shaft − x_plat`.
-Both tables come from the scale calibration (see [Measurement.md](Measurement.md)).
+**Force.** Estimated from the pressure DC, with the table from the scale calibration
+(see [Measurement.md](Measurement.md)): `cal <b> force <n>` then `cal <b> fp <start> <hPa> <N> ..`.
+The cord stretch `x_shaft − x_plat` was a second estimate until Dec 2026. On rev 1, friction in
+the cord path puts its pressing and releasing curves about 1 N apart, so it was removed. The
+stored calibration keeps the old fields (unused), so calibrations saved before stay valid.
 Calibration upload is staged per part: shaft, platform and force can each be uploaded alone.
 On commit the uploaded parts are validated and the others are kept, except that a new shaft
 invalidates the platform table (different angle frame). `cal <b> force off` disables the
@@ -180,10 +183,10 @@ Verified on the PC: `Tools/tests/host` compiles the unmodified `ctrl.c` against 
 runs the closed-loop scenarios against a plant model. The calibration comes from the real
 Python pipeline (`tests/gen_cal_cmds.py`). Scenarios: position, release, pressure on skin,
 slack/re-tension, breakaway latch, overpressure relief, stall at an early stop without a
-false breakaway, force control from pressure and from stretch (with a scale-style
-calibration in the simulation), force overload relief, partial calibration uploads. It also
-showed that the stretch estimator needs a compliant structure, that the old force
-calibration must be off during a new one, and that `brk` must exceed the normal stretch. This test found two host/firmware convention bugs before hardware
+false breakaway, 0.2 mm steps against a growing load with friction (no stall, no hunting),
+force control from pressure (with a scale-style calibration in the simulation), force
+overload relief, partial calibration uploads. It also showed that the old force calibration
+must be off during a new one, and that `brk` must exceed the normal stretch. This test found two host/firmware convention bugs before hardware
 (table printing precision, flat table start), both fixed.
 
 ## 7. Power, wake and LEDs

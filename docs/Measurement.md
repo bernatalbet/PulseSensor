@@ -4,10 +4,10 @@
 
 | Quantity | Unit | Source | Notes |
 |----------|------|--------|-------|
-| Hold-down force per branch | N | calibrated estimate (pressure DC or cord stretch) | set point of the force loop |
+| Hold-down force per branch | N | calibrated estimate from the pressure DC | set point of the force loop |
 | Contact pressure DC per sensor | hPa | LPS28DFW, relative to an unloaded baseline | 1 mmHg = 1.333 hPa |
 | Arterial pulse (AC) per sensor | Pa | same sensors, band-passed 0.5–12 Hz | as seen through the silicone |
-| Cord position / platform position | mm | shaft and platform TMAG + calibration | safety, stretch |
+| Cord position / platform position | mm | shaft and platform TMAG + calibration | safety (slack, breakaway) |
 
 All 9 pressure sensors are sampled at the same instant, at 200 Hz.
 
@@ -33,28 +33,27 @@ the scale.
 2. The branch steps down (default 0.2 mm). Each step waits for the rubber to settle (creep,
    default 3 s), then averages the device and the scale over the same time window. It stops at the force or pressure limit, then steps
    back up (hysteresis).
-3. Two tables are fitted, each with up to 16 points:
-   - **from pressure:** mean DC of the 3 sensors (hPa) → N
-   - **from stretch:** `x_shaft − x_plat` (mm) → N, i.e. the cord + structure acting as a spring
+3. One table is fitted, up to 16 points: mean DC of the 3 sensors (hPa) → N. The cord
+   stretch `x_shaft − x_plat` is logged at each step too, but only for the breakaway
+   threshold.
 
 **Reading the result:**
-- *rms error* and *hysteresis* per estimator; the lower rms is recommended as the source.
-- *Structure compliance* (mm/N) and *max stretch*. The stretch estimator only works if the
-  stretch per newton is much larger than the position-estimate error (~0.1 mm). With a
-  stiff cord (e.g. 0.03 mm/N) it is unusable; with a compliant one (0.3 mm/N) it works.
-  The host simulation confirmed both cases.
-- *Suggested breakaway threshold:* the breakaway guard must sit above the normal stretch at
-  maximum force (`ctrl set brk <mm>`). Otherwise strong pressing looks like a breakaway.
+- *rms error* and *hysteresis* of the pressure table. On the bench (rev 1, branch B, Dec
+  2026): 0.07 N rms, up to ~0.4 N apart pressing vs releasing (rubber creep).
+- *Max cord stretch* and the *suggested breakaway threshold*: the breakaway guard must sit
+  above the normal stretch at maximum force (`ctrl set brk <mm>`). Otherwise strong
+  pressing looks like a breakaway. The stretch plot shows it as a dashed line.
 
-Upload it when the GUI asks at the end of the run (the force source is chosen in the Force
-box). Then `ctrl <b> force <N>` holds a force.
+Why stretch is no force estimate: on the same run, the stretch at a given force differed by
+up to ~1.2 N between pressing and releasing. Friction in the cord path and the arm pivot
+acts against the motion, so the cord tension and the force on the scale differ by the
+friction, with the sign of the direction of motion.
+
+Upload it when the GUI asks at the end of the run. Then `ctrl <b> force <N>` holds a force.
 
 **Caveat (important):** the pressure → force relation depends on the contact (area,
-curvature, stiffness). It is exact for the rubber and approximate on a wrist. The stretch
-estimator does not depend on the contact. If the structure is compliant enough to use it,
-compare both estimates on a real wrist (both are logged): their agreement tells you how
-well the rubber calibration transfers. Calibrating with two rubber hardnesses brackets the
-error.
+curvature, stiffness). It is exact for the rubber and approximate on a wrist. Calibrating
+with two rubber hardnesses brackets the error.
 
 ## 3. Pulse sweep (the measurement)
 

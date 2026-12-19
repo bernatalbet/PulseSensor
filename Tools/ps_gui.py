@@ -1265,8 +1265,8 @@ class MainWindow(QtWidgets.QMainWindow):
         g4 = QtWidgets.QGroupBox("Force  (rubber on a scale, device fixed)")
         f4 = QtWidgets.QFormLayout(g4)
         f4.addRow(QtWidgets.QLabel("Needs shaft + platform on the device, and the force\nscale connected. Head starts above the rubber."))
-        self.cf_step = QtWidgets.QDoubleSpinBox(minimum=0.05, maximum=1.0, value=0.2, singleStep=0.05, decimals=2, suffix=" mm")
-        self.cf_settle = QtWidgets.QDoubleSpinBox(minimum=1.0, maximum=30, value=3.0, suffix=" s")
+        self.cf_step = QtWidgets.QDoubleSpinBox(minimum=0.05, maximum=1.0, value=0.1, singleStep=0.05, decimals=2, suffix=" mm")
+        self.cf_settle = QtWidgets.QDoubleSpinBox(minimum=1.0, maximum=30, value=1.0, suffix=" s")
         self.cf_fmax = QtWidgets.QDoubleSpinBox(minimum=0.5, maximum=10, value=3.0, decimals=1, suffix=" N")
         self.cf_pmax = QtWidgets.QDoubleSpinBox(minimum=10, maximum=2000, value=300, decimals=0, suffix=" hPa")
         self.scale_panel = ScalePanel(lambda: self.dev.port if self.dev else None)
@@ -1276,11 +1276,6 @@ class MainWindow(QtWidgets.QMainWindow):
         f4.addRow("Settle per step (rubber creep)", self.cf_settle)
         f4.addRow("Stop at force", self.cf_fmax)
         f4.addRow("Stop at pressure", self.cf_pmax)
-        self.cu_src = QtWidgets.QComboBox()
-        self.cu_src.addItems(["auto", "pressure", "stretch"])
-        self.cu_src.setToolTip("Which estimate the device uses for force control. auto = the one the run "
-                               "recommends (shown in the result)")
-        f4.addRow("Force source", self.cu_src)
         self.btn_cf = QtWidgets.QPushButton("Run force calibration", clicked=self._cal_run_force)
         f4.addRow(self.btn_cf)
         lv.addWidget(g4)
@@ -1329,7 +1324,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cal_tabs.addTab(gp, "Platform result")
         gf = pg.GraphicsLayoutWidget()
         self.pl_fp = gf.addPlot(row=0, col=0, title="Force (N) vs pressure DC (hPa), filled = up, hollow = down")
-        self.pl_fs = gf.addPlot(row=0, col=1, title="Force (N) vs cord stretch x_shaft - x_plat (mm)")
+        self.pl_fs = gf.addPlot(row=0, col=1, title="Force (N) vs cord stretch x_shaft - x_plat (mm): "
+                                "breakaway threshold only (dashed = suggested brk)")
         self.cal_tabs.addTab(gf, "Force result")
         h.addWidget(self.cal_tabs, 1)
         self.cal_branch.currentTextChanged.connect(self._cal_load_shaft)
@@ -1448,7 +1444,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         b = res.get("branch", self.cal_branch.currentText())
         shaft = plat = force = None
-        src, files = None, [path]
+        files = [path]
         if kind == "shaft":
             shaft = res
         elif kind == "platform":
@@ -1464,14 +1460,13 @@ class MainWindow(QtWidgets.QMainWindow):
             plat, files = res, [sp, path]
         elif kind == "force":
             force = res
-            src = {"auto": None, "pressure": 0, "stretch": 1}[self.cu_src.currentText()]
         else:
             return
         dev = self.dev
 
         def work():
             try:
-                st = calrun.upload(dev, b, shaft, plat, force, src)
+                st = calrun.upload(dev, b, shaft, plat, force)
                 self.bridge.cal_log.emit(f"uploaded {b}: {st}")
                 self.bridge.stored.emit()
             except Exception as e:      # noqa: BLE001 - shown to the user
@@ -1504,8 +1499,8 @@ class MainWindow(QtWidgets.QMainWindow):
         note = {"shaft": "\n\nA new shaft calibration invalidates the platform calibration on the device: "
                          "re-run the platform calibration afterwards.",
                 "platform": "\n\nThis enables the control loop, the stroke limits and parking before power-down.",
-                "force": f"\n\nForce source: {self.cu_src.currentText()}. The run turned the old force calibration "
-                         "off: until you upload this one the device has none."}[kind]
+                "force": "\n\nThe run turned the old force calibration off: until you upload this one "
+                         "the device has none."}[kind]
         q = QtWidgets.QMessageBox.question(
             self, "Upload calibration",
             f"The {kind} calibration of branch {res.get('branch', '?')} is saved to a file but not on the "
@@ -1579,15 +1574,19 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _cal_show_force(self, res, path):
         self.cal_tabs.setCurrentIndex(2)
-        for pl, key, xk in ((self.pl_fp, "from_pressure", "_p"), (self.pl_fs, "from_stretch", "_s")):
+        for pl in (self.pl_fp, self.pl_fs):
             pl.clear()
-            t = res.get(key)
-            if t:
-                pl.plot(t["x"], t["N"], pen=pg.mkPen("#d62728", width=2))
+        t = res.get("from_pressure")
+        if t:
+            self.pl_fp.plot(t["x"], t["N"], pen=pg.mkPen("#d62728", width=2))
+        for pl, xk in ((self.pl_fp, "_p"), (self.pl_fs, "_s")):
             if xk in res:
                 x, f, up = np.asarray(res[xk], float), np.asarray(res["_f"], float), np.asarray(res["_up"], bool)
                 pl.plot(x[up], f[up], pen=None, symbol="o", symbolSize=7, symbolBrush=PEN[1])
                 pl.plot(x[~up], f[~up], pen=None, symbol="o", symbolSize=7, symbolBrush=None, symbolPen=PEN[1])
+        if res.get("suggested_brk_mm") is not None:
+            self.pl_fs.addItem(pg.InfiniteLine(res["suggested_brk_mm"], angle=90,
+                                               pen=pg.mkPen("#d62728", width=1, style=QtCore.Qt.PenStyle.DashLine)))
 
         def desc(t, unit):
             if not t:
@@ -1595,15 +1594,13 @@ class MainWindow(QtWidgets.QMainWindow):
             h = t.get("hysteresis_N")
             return (f"rms error {t['rms_N']:.3f} N, sensitivity {t['sensitivity']:.4f} N/{unit}, "
                     f"hysteresis {('%.3f N' % h) if h is not None else '-'}")
-        smm = res.get("stretch_mm_per_N")
+        brk = res.get("suggested_brk_mm")
         self.cal_summary.setText(
             f"<b>Force {res.get('branch', '')}</b>: {res['points']} points, up to {res['f_max_N']:.2f} N<br>"
             f"from pressure: {desc(res.get('from_pressure'), 'hPa')}<br>"
-            f"from stretch: {desc(res.get('from_stretch'), 'mm')}<br>"
-            + (f"structure compliance {smm:.3f} mm/N, max stretch {res['max_stretch_mm']:.3f} mm "
-               f"-> set breakaway threshold &gt; {res['suggested_brk_mm']:.2f} mm (ctrl set brk)<br>" if smm else "")
-            + f"recommended source: <b>{'stretch' if res.get('recommended_src') else 'pressure'}</b>"
-            f"<br><small>{path}</small>")
+            + (f"max cord stretch {res['max_stretch_mm']:.3f} mm -> breakaway threshold &gt; {brk:.2f} mm "
+               f"(ctrl set brk; dashed line)<br>" if brk is not None else "")
+            + f"<small>{path}</small>")
 
     # ------------------------------------------------------------------ pulse sweep
     def _sweep_tab(self):

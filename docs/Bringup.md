@@ -62,8 +62,8 @@ inputs are HIGH/HIGH (brake) and that the PWM input shows 20 kHz with its **low*
 | 6 | Press the head with a finger while holding a position | `x_plat − x_shaft` stays below `brk` (1.0 mm) until the protection really lifts. Use it to tune `ctrl set brk` / `slack` |
 | 7 | Push the head until the protection lifts | `ARM NOT FOLLOWING THE CORD`, mode UNWIND: the cord is given back until cord and arm agree (the protection drops back on its magnets), then idle with the fault cleared. Still held up: it stops after releasing the largest mismatch seen + 0.5 mm. A fast push from far down must still re-seat it, fault latched; **Clear** or **Rewind** tries again |
 | 8 | Hold the arm down, command a release | `FAULT slack`, mode RETENSION, then it holds |
-| 9 | Rubber (Shore 10A) on a scale under the head → Calibration → **Force** | tables from pressure and from stretch, compliance mm/N, suggested `brk` |
-| 10 | Upload when asked (force source in the Force box), Control → **Force** 1 / 2 / 3 N on the rubber | scale reads the set force |
+| 9 | Rubber (Shore 10A) on a scale under the head → Calibration → **Force** | pressure → force table (rms, hysteresis), max cord stretch, suggested `brk` |
+| 10 | Upload when asked, Control → **Force** 1 / 2 / 3 N on the rubber | scale reads the set force |
 | 11 | On the wrist: **Zero pressure** (nothing touching), then **Pulse sweep** 0.5:0.5:5 N | amplitude curves per sensor, optimal force per branch, CSV in `Tools/sweeps/` |
 
 ## 5. Deep sleep, wake, LEDs

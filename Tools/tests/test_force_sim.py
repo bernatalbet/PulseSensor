@@ -22,10 +22,10 @@ def test_force_cal_and_sweep():
         # 1. scale calibration on branch A (scale reading = true force + 5 mN noise)
         read = lambda seconds: dev.true_force("A") + rng.normal(0, 0.005)
         res = run.run_force("A", step_mm=0.3, settle_s=0.4, avg_s=0.3, f_max=5.0, p_max=300, read_force=read)
-        fp, fs = res["from_pressure"], res["from_stretch"]
+        fp = res["from_pressure"]
         print(f"force cal: {res['points']} points, max {res['f_max_N']:.2f} N; pressure rms {fp['rms_N']:.3f} N, "
-              f"stretch rms {fs['rms_N']:.3f} N, {res['stretch_mm_per_N']:.3f} mm/N, "
-              f"suggested brk {res['suggested_brk_mm']:.2f} mm, recommended src {res['recommended_src']}")
+              f"max stretch {res['max_stretch_mm']:.3f} mm, suggested brk {res['suggested_brk_mm']:.2f} mm")
+        assert "from_stretch" not in res and res["suggested_brk_mm"] > res["max_stretch_mm"]
         assert res["f_max_N"] >= 4.5
         assert fp["rms_N"] < 0.1
         # sensor sees 20 hPa/N on the middle lane, mean of the 3 lanes = 20*(0.9+1+0.85)/3 hPa/N
@@ -33,7 +33,8 @@ def test_force_cal_and_sweep():
 
         # 2. upload (force only) for all branches
         lines = calrun.upload_lines("A", force=res)
-        assert lines[0].startswith("cal A force") and lines[-1] == "cal A commit"
+        assert lines[0] == f"cal A force {len(fp['x'])}" and lines[-1] == "cal A commit"
+        assert all(ln.split()[2] in ("force", "fp", "commit") for ln in lines)
         assert max(len(ln) for ln in lines) < 250 and max(len(ln.split()) for ln in lines) <= 40
         for b in "ABC":
             calrun.upload(dev, b, force=res)

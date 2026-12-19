@@ -938,8 +938,8 @@ static void cmd_ctrl(proto_io_t *io, int argc, char **argv)
  * cal <b> plat <sign> <ax> <ay> <az> <cx> <cy> <cz> <top_deg> <travel_mm> <n> [asign]
  *   (asign: direction of the calibrated shaft angle while winding; default = sign)
  * cal <b> tab <start> <mm0> <sig0> <mm1> <sig1> ..
- * cal <b> force <src 0=pressure|1=stretch> <n_p> <n_s>   |   cal <b> force off
- * cal <b> fp <start> <hPa0> <N0> ..   /   cal <b> fs <start> <mm0> <N0> ..  */
+ * cal <b> force <n>   |   cal <b> force off        (n points of pressure DC -> N)
+ * cal <b> fp <start> <hPa0> <N0> ..  */
 static void cmd_cal(proto_io_t *io, int argc, char **argv)
 {
     char b[300];
@@ -994,17 +994,16 @@ static void cmd_cal(proto_io_t *io, int argc, char **argv)
         e = ctrl_cal_tab(br, (int)strtol(argv[3], NULL, 10), mm, sig, n);
     } else if (!strcasecmp(op, "force") && argc >= 4 && !strcasecmp(argv[3], "off")) {
         e = ctrl_cal_force_off(br);
-    } else if (!strcasecmp(op, "force") && argc >= 6) {
-        e = ctrl_cal_force(br, (int)strtol(argv[3], NULL, 10), (int)strtol(argv[4], NULL, 10),
-                           (int)strtol(argv[5], NULL, 10));
-    } else if ((!strcasecmp(op, "fp") || !strcasecmp(op, "fs")) && argc >= 6 && (argc - 4) % 2 == 0) {
+    } else if (!strcasecmp(op, "force") && argc == 4) {
+        e = ctrl_cal_force(br, (int)strtol(argv[3], NULL, 10));
+    } else if (!strcasecmp(op, "fp") && argc >= 6 && (argc - 4) % 2 == 0) {
         float x[MAX_ARGS / 2], f[MAX_ARGS / 2];
         int n = 0;
         for (int i = 4; i + 1 < argc; i += 2) {
             x[n] = strtof(argv[i], NULL);
             f[n++] = strtof(argv[i + 1], NULL);
         }
-        e = ctrl_cal_ftab(br, !strcasecmp(op, "fs"), (int)strtol(argv[3], NULL, 10), x, f, n);
+        e = ctrl_cal_ftab(br, (int)strtol(argv[3], NULL, 10), x, f, n);
     }
     if (e != ESP_OK) {
         ERR("cal", esp_err_to_name(e));

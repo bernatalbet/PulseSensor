@@ -58,11 +58,12 @@ typedef struct {
     uint8_t n;
     float tab_mm[TAB_MAX], tab_sig[TAB_MAX];   /* tab_sig strictly increasing */
     uint8_t plat_ok;
-    /* force (rubber on a scale): two independent estimates */
-    uint8_t f_src;                  /* 0 = from pressure DC, 1 = from cord stretch */
-    uint8_t fp_n, fs_n;
+    /* force (rubber on a scale): from the pressure DC */
+    uint8_t f_src;                  /* unused (was: 1 = from cord stretch), kept for the stored layout */
+    uint8_t fp_n, fs_n;             /* fs_n: unused, as f_src */
     float fp_x[FT_MAX], fp_N[FT_MAX];          /* p_dc (hPa) -> N, x increasing */
-    float fs_x[FT_MAX], fs_N[FT_MAX];          /* x_shaft - x_plat (mm) -> N, x increasing */
+    float fs_x[FT_MAX], fs_N[FT_MAX];          /* unused (cord stretch table: friction in the cord path
+                                                * made it 1 N apart up vs down), kept for the layout */
     uint8_t force_ok;
 } cal_data_t;
 
@@ -81,6 +82,9 @@ typedef struct {
     float x_shaft, x_plat, x_target;
     float rt_x0;                    /* x_shaft when re-tensioning started */
     float rt_max, rt_dmax, rt_boost;    /* most cord to wind (mm), duty cap, duty added so far */
+    float pos_boost;                /* position loop: friction duty added while the shaft is stuck */
+    int8_t pos_dir;                 /* direction the position loop last drove (+1 wind, -1 release) */
+    bool pos_held;                  /* arrived: braked until the error leaves 2x the deadband */
     float wv_x0;                    /* cord position when the waving started */
     bool unwind_hold;               /* no automatic unwind until clear / rewind / a new move
                                      * (it gave up, or it was stopped by the user) */
@@ -164,7 +168,7 @@ static bool s_staging[NUM_BRANCHES];                    /* stage started from th
 static bool s_up_shaft[NUM_BRANCHES], s_up_plat[NUM_BRANCHES], s_up_force[NUM_BRANCHES];
 static uint32_t s_stage_lut[NUM_BRANCHES][LUT_N / 32];  /* written-bins bitmap */
 static uint64_t s_stage_tab[NUM_BRANCHES];
-static uint32_t s_stage_fp[NUM_BRANCHES], s_stage_fs[NUM_BRANCHES];
+static uint32_t s_stage_fp[NUM_BRANCHES];
 static br_t s_br[NUM_BRANCHES];
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool s_guard = true;
@@ -254,6 +258,20 @@ static float interp_tab(const float *x, const float *y, int n, float v)
 static bool mode_driving(ctrl_mode_t m)
 {
     return m == CTRL_POS || m == CTRL_PRESS || m == CTRL_FORCE || m == CTRL_WAVE;
+}
+
+/* A new target (or a new way of producing one): the position loop starts afresh. */
+static void pos_reset(br_t *r)
+{
+    r->pos_boost = 0;
+    r->pos_dir = 0;
+    r->pos_held = false;
+}
+
+/* Shaft not turning: less than stall_deg over the last 100 ms. */
+static bool shaft_stuck(const br_t *r)
+{
+    return r->hist_n >= HIST_N && fabsf(r->unw - r->hist[r->hist_i]) < s_cfg.stall_deg;
 }
 
 static void retension_begin(br_t *r, ctrl_mode_t back, float max_mm, float dmax)
@@ -443,11 +461,8 @@ static void estimate_force(br_t *r, const cal_data_t *c)
     if (!c->force_ok) {
         return;
     }
-    if (c->f_src == 0 && c->fp_n >= 2 && r->p0_ok) {
+    if (c->fp_n >= 2 && r->p0_ok) {
         r->f_est = fmaxf(0.0f, interp_tab(c->fp_x, c->fp_N, c->fp_n, r->p_dc));
-        r->have_f = true;
-    } else if (c->f_src == 1 && c->fs_n >= 2 && r->have_xs && r->have_xp) {
-        r->f_est = fmaxf(0.0f, interp_tab(c->fs_x, c->fs_N, c->fs_n, r->x_shaft - r->x_plat));
         r->have_f = true;
     }
 }
@@ -549,6 +564,7 @@ static void control(int b, br_t *r, const cal_data_t *c, bool mag_ok, action_t *
         if (r->x_plat - r->x_shaft < r->gap_ref + s_cfg.slack * 0.5f) {
             ctrl_mode_t back = r->prev_mode;
             r->mode = mode_driving(back) ? back : CTRL_IDLE;     /* same target as before */
+            pos_reset(r);
             r->brake_req = false;
             u = 0;
             if (r->mode == CTRL_IDLE) {     /* ctrl_rewind done */
@@ -630,17 +646,38 @@ static void control(int b, br_t *r, const cal_data_t *c, bool mag_ok, action_t *
         }
         __attribute__((fallthrough));
     case CTRL_POS: {
+        /* P + dmin alone stops a few hundredths short under load (friction and the load
+         * grow, the P term shrinks) and would sit there powered. So: while the shaft is
+         * stuck short of the target, add friction duty (only then: a plain integrator
+         * winds up during the static friction and overshoots once the shaft breaks free);
+         * keep it while moving; brake inside the deadband and stay braked until the error
+         * leaves twice the deadband (no twitching at its edge). */
         float e = r->x_target - r->x_shaft;
-        if (fabsf(e) < s_cfg.deadband) {
+        const float ae = fabsf(e);
+        if (ae < s_cfg.deadband || (r->pos_held && ae < 2.0f * s_cfg.deadband)) {
             u = 0;
+            r->pos_held = true;
+            r->pos_boost = 0;
         } else {
-            u = s_cfg.kp * e + (e > 0 ? s_cfg.dmin : -s_cfg.dmin);
-            u = clampf(u, -s_cfg.dmax, s_cfg.dmax);
+            const int8_t dir = e > 0 ? 1 : -1;
+            if (dir != r->pos_dir) {            /* overshoot or new direction: friction starts afresh */
+                r->pos_boost = 0;
+                r->pos_dir = dir;
+            }
+            r->pos_held = false;
+            const float base = fminf(s_cfg.kp * ae + s_cfg.dmin, s_cfg.dmax);
+            /* boost only once the slew has delivered the duty asked for, and the shaft still does not turn */
+            if (fabsf(r->u) >= base + r->pos_boost - 0.005f && shaft_stuck(r)) {
+                r->pos_boost += RT_BOOST;
+            }
+            r->pos_boost = fminf(r->pos_boost, s_cfg.dmax - base);    /* base grows with the error too */
+            u = (float)dir * (base + r->pos_boost);
         }
         /* Releasing: the return magnets lift the arm slower than the motor unwinds. Wait for
          * the arm instead of letting the cord go loose (it slips off the spool). */
         if (u < 0 && s_guard && r->x_plat - r->x_shaft > r->gap_ref + s_cfg.slack * 0.5f) {
             u = 0;
+            r->pos_boost = 0;                   /* waiting, not stuck */
         }
         break;
     }
@@ -653,16 +690,18 @@ static void control(int b, br_t *r, const cal_data_t *c, bool mag_ok, action_t *
         r->fault |= CF_RANGE;
     }
 
-    /* stall: duty applied but the shaft does not turn */
-    const bool rt = r->mode == CTRL_RETENSION || r->mode == CTRL_UNWIND;  /* a stall only once its duty is at the cap */
+    /* stall: duty applied but the shaft does not turn. Modes that add friction duty while
+     * stuck (position family, re-tension, unwind) stall only once that duty is at its cap. */
+    const bool rt = r->mode == CTRL_RETENSION || r->mode == CTRL_UNWIND;
     const float rt_cap = fmaxf(r->rt_dmax, r->mode == CTRL_UNWIND ? s_cfg.relief : s_cfg.retension);
-    if (fabsf(r->u) >= (rt ? rt_cap - 0.01f : s_cfg.stall_duty) && r->hist_n >= HIST_N) {
-        float moved = fabsf(r->unw - r->hist[r->hist_i]);   /* oldest entry = 100 ms ago */
-        r->stall_cnt = moved < s_cfg.stall_deg ? r->stall_cnt + 1 : 0;
+    const float stall_at = rt ? rt_cap - 0.01f : mode_driving(r->mode) ? s_cfg.dmax - 0.01f : s_cfg.stall_duty;
+    if (fabsf(r->u) >= stall_at && r->hist_n >= HIST_N) {
+        r->stall_cnt = shaft_stuck(r) ? r->stall_cnt + 1 : 0;
         if (r->stall_cnt * SENSE_SLOT_US / 1000 >= (int)s_cfg.stall_ms) {
             r->fault |= CF_STALL;
             r->cool_cnt = 60;            /* 300 ms */
             r->stall_cnt = 0;
+            r->pos_boost = 0;            /* the retry builds the friction duty up again */
             if (rt) {                    /* can't turn it: give up instead of retrying for ever */
                 r->unwind_hold |= r->mode == CTRL_UNWIND;
                 r->mode = CTRL_IDLE;
@@ -824,6 +863,7 @@ static esp_err_t set_mode(int b, ctrl_mode_t m, float target)
         }
         r->gap_ref = r->have_xs && r->have_xp ? fmaxf(r->x_plat - r->x_shaft, 0.0f) : 0.0f;
         r->unwind_hold = false;
+        pos_reset(r);
         r->mode = m;
         r->applied_valid = false;
     }
@@ -864,6 +904,7 @@ esp_err_t ctrl_wave(float stroke_mm, float period_s)
                 r->x_target = r->wv_x0;
                 r->gap_ref = r->have_xs && r->have_xp ? fmaxf(r->x_plat - r->x_shaft, 0.0f) : 0.0f;
                 r->unwind_hold = false;
+                pos_reset(r);
                 r->mode = CTRL_WAVE;
                 r->applied_valid = false;
             }
@@ -1231,18 +1272,19 @@ esp_err_t ctrl_cal_tab(int b, int start, const float *mm, const float *sig, int 
     return ESP_OK;
 }
 
-esp_err_t ctrl_cal_force(int b, int src, int np, int ns)
+esp_err_t ctrl_cal_force(int b, int np)
 {
-    if (b < 0 || b >= NUM_BRANCHES || (src != 0 && src != 1) || np < 0 || np > FT_MAX || ns < 0 ||
-        ns > FT_MAX || (np < 2 && ns < 2)) {
+    if (b < 0 || b >= NUM_BRANCHES || np < 2 || np > FT_MAX) {
         return ESP_ERR_INVALID_ARG;
     }
     cal_data_t *c = stage(b);
-    c->f_src = (uint8_t)src;
+    c->f_src = 0;
     c->fp_n = (uint8_t)np;
-    c->fs_n = (uint8_t)ns;
+    c->fs_n = 0;
+    memset(c->fs_x, 0, sizeof(c->fs_x));
+    memset(c->fs_N, 0, sizeof(c->fs_N));
     s_up_force[b] = true;
-    s_stage_fp[b] = s_stage_fs[b] = 0;
+    s_stage_fp[b] = 0;
     return ESP_OK;
 }
 
@@ -1262,20 +1304,19 @@ esp_err_t ctrl_cal_force_off(int b)
     return ESP_OK;
 }
 
-esp_err_t ctrl_cal_ftab(int b, bool stretch, int start, const float *x, const float *f, int n)
+esp_err_t ctrl_cal_ftab(int b, int start, const float *x, const float *f, int n)
 {
     if (b < 0 || b >= NUM_BRANCHES || !s_up_force[b]) {
         return ESP_ERR_INVALID_ARG;
     }
     cal_data_t *c = &s_stage[b];
-    int max = stretch ? c->fs_n : c->fp_n;
-    if (start < 0 || start + n > max) {
+    if (start < 0 || start + n > c->fp_n) {
         return ESP_ERR_INVALID_ARG;
     }
     for (int i = 0; i < n; i++) {
-        (stretch ? c->fs_x : c->fp_x)[start + i] = x[i];
-        (stretch ? c->fs_N : c->fp_N)[start + i] = f[i];
-        (stretch ? &s_stage_fs[b] : &s_stage_fp[b])[0] |= 1u << (start + i);
+        c->fp_x[start + i] = x[i];
+        c->fp_N[start + i] = f[i];
+        s_stage_fp[b] |= 1u << (start + i);
     }
     return ESP_OK;
 }
@@ -1321,12 +1362,10 @@ esp_err_t ctrl_cal_commit(int b, char *why, size_t n)
         w += snprintf(why + w, n - w, "platform:%s ", !full ? "TABLE_INCOMPLETE" : mono ? "ok" : "NOT_MONOTONIC");
     }
     if (s_up_force[b]) {
-        bool okp = c->fp_n < 2 || (s_stage_fp[b] == mask_n(c->fp_n) && increasing(c->fp_x, c->fp_n));
-        bool oks = c->fs_n < 2 || (s_stage_fs[b] == mask_n(c->fs_n) && increasing(c->fs_x, c->fs_n));
-        bool src = (c->f_src == 0 ? c->fp_n : c->fs_n) >= 2;
-        c->force_ok = okp && oks && src;
+        bool full = s_stage_fp[b] == mask_n(c->fp_n);
+        c->force_ok = full && increasing(c->fp_x, c->fp_n);
         fail |= !c->force_ok;
-        w += snprintf(why + w, n - w, "force:%s ", c->force_ok ? "ok" : !src ? "NO_TABLE_FOR_SOURCE" : "BAD_TABLE");
+        w += snprintf(why + w, n - w, "force:%s ", c->force_ok ? "ok" : !full ? "TABLE_INCOMPLETE" : "NOT_MONOTONIC");
     }
     if (s_up_shaft[b] && !s_up_plat[b] && c->plat_ok) {
         c->plat_ok = 0;                        /* new shaft frame: the old platform table no longer matches */
@@ -1369,13 +1408,11 @@ int ctrl_cal_format(int b, char *buf, size_t n)
     }
     const cal_data_t *c = &s_cal[b];
     return snprintf(buf, n, "shaft=%d xc=%.3f zc=%.3f a=%.3f b=%.3f rot=%.4f platform=%d sign=%d asign=%d "
-                            "top_deg=%.2f travel_mm=%.3f n=%d force=%d src=%s fp_n=%d fs_n=%d "
-                            "fp_max=%.2fN@%.1fhPa fs_max=%.2fN@%.3fmm",
+                            "top_deg=%.2f travel_mm=%.3f n=%d force=%d fp_n=%d fp_max=%.2fN@%.1fhPa",
                     c->shaft_ok, c->xc, c->zc, c->a, c->b, c->rot, c->plat_ok, c->sign, (int)ang_sign(c),
                     c->top_deg,
-                    c->travel_mm, c->n, c->force_ok, c->f_src ? "stretch" : "pressure", c->fp_n, c->fs_n,
-                    c->fp_n ? c->fp_N[c->fp_n - 1] : 0, c->fp_n ? c->fp_x[c->fp_n - 1] : 0,
-                    c->fs_n ? c->fs_N[c->fs_n - 1] : 0, c->fs_n ? c->fs_x[c->fs_n - 1] : 0);
+                    c->travel_mm, c->n, c->force_ok, c->fp_n,
+                    c->fp_n ? c->fp_N[c->fp_n - 1] : 0, c->fp_n ? c->fp_x[c->fp_n - 1] : 0);
 }
 
 esp_err_t ctrl_init(void)

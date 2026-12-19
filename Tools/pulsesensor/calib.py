@@ -421,7 +421,9 @@ def _monotonic_table(x: np.ndarray, f: np.ndarray, n_max: int = FT_MAX) -> tuple
 
 def force_calibration(p_hpa, stretch_mm, force_n, going_up) -> dict:
     """Scale calibration. Per step: mean pressure DC (hPa, rel. to unloaded), mean stretch
-    x_shaft - x_plat (mm, NaN if positions unavailable), scale force (N), direction."""
+    x_shaft - x_plat (mm, NaN if positions unavailable), scale force (N), direction.
+    Force comes from the pressure only. The stretch is no force estimate (friction in the
+    cord path: ~1 N apart pressing vs releasing on rev 1); it gives the breakaway threshold."""
     p = np.asarray(p_hpa, float)
     st = np.asarray(stretch_mm, float)
     f = np.asarray(force_n, float)
@@ -451,12 +453,7 @@ def force_calibration(p_hpa, stretch_mm, force_n, going_up) -> dict:
                      "sensitivity": float(np.ptp(tf) / max(np.ptp(tx), 1e-9))}
 
     evaluate(p, "from_pressure")
-    evaluate(st, "from_stretch")
-    cands = {k: res[k]["rms_N"] for k in ("from_pressure", "from_stretch") if res.get(k)}
-    res["recommended_src"] = 1 if cands and min(cands, key=cands.get) == "from_stretch" else 0
-    fs = res.get("from_stretch")
-    if fs:
-        res["stretch_mm_per_N"] = 1.0 / fs["sensitivity"] if fs["sensitivity"] > 0 else None
+    if np.isfinite(st).any():
         res["max_stretch_mm"] = float(np.nanmax(st))
         res["suggested_brk_mm"] = float(np.nanmax(st) * 1.5 + 0.3)     # breakaway above normal stretch
     res["_p"], res["_s"], res["_f"], res["_up"] = p, st, f, up

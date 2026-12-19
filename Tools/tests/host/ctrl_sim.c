@@ -87,13 +87,14 @@ static void plant_solve(void)
 }
 
 static double g_stiction;       /* duty below which the motor does not turn */
+static double g_fric_n;         /* ... plus this much duty per N of cord force (gearbox friction under load) */
 static double g_vup;            /* > 0: the arm rises at most this fast (mm/s), the cord goes loose */
 static int g_reseat;            /* a lifted protection platform drops back as the cord is released */
 static void plant_step(double dt)
 {
     static double arm_prev;
     plant_solve();
-    double d = g_jam || fabs(g_duty[0]) < g_stiction ? 0 : g_duty[0];
+    double d = g_jam || fabs(g_duty[0]) < g_stiction + g_fric_n * P.F ? 0 : g_duty[0];
     if (d != 0) {
         double w = W_FREE * d;
         if (TS * d > 0) {                           /* winding against the cord force */
@@ -188,9 +189,9 @@ static ctrl_status_t st(void);
 
 /* Scale calibration, as on the bench: rubber (skin model) under the head, step the
  * position, wait, read the "scale" (true skin force) and the device estimates. */
-static void upload_force(int src)
+static void upload_force(void)
 {
-    float px[FT_MAX], pN[FT_MAX], sx[FT_MAX], sN[FT_MAX];
+    float px[FT_MAX], pN[FT_MAX], sx[FT_MAX], sN[FT_MAX];   /* sx: stretch, logged only */
     int n = 0;
     ctrl_cal_force_off(0);                 /* the old force calibration must not act during the run */
     P.skin = 1; P.xs = 1.5; P.ks = 4.0;
@@ -209,17 +210,15 @@ static void upload_force(int src)
     /* tables need increasing x (host does the same: sort + enforce) */
     for (int a = 1; a < n; a++) {
         if (px[a] <= px[a - 1]) px[a] = px[a - 1] + 0.01f;
-        if (sx[a] <= sx[a - 1]) sx[a] = sx[a - 1] + 0.0005f;
     }
-    if (ctrl_cal_force(0, src, n, n) || ctrl_cal_ftab(0, false, 0, px, pN, n) ||
-        ctrl_cal_ftab(0, true, 0, sx, sN, n)) {
+    if (ctrl_cal_force(0, n) || ctrl_cal_ftab(0, 0, px, pN, n)) {
         printf("force upload failed\n");
         exit(2);
     }
     char why[200];
     esp_err_t e = ctrl_cal_commit(0, why, sizeof(why));
-    printf("force cal (kc=%.0f N/mm, src %s): %d points, stretch %.3f..%.3f mm for %.1f..%.1f N -> %d\n",
-           P.kc, src ? "stretch" : "pressure", n, sx[0], sx[n - 1], sN[0], sN[n - 1], e);
+    printf("force cal: %d points, %.0f..%.0f hPa, stretch %.3f..%.3f mm for %.1f..%.1f N -> %d\n",
+           n, px[0], px[n - 1], sx[0], sx[n - 1], pN[0], pN[n - 1], e);
     ctrl_idle(0);
     run(0.2);
     ctrl_clear(0);     /* holding up to ~8 N on the skin while recording the table may flag a
@@ -502,10 +501,55 @@ int main(int argc, char **argv)
     P.skin = 0;
     P.x_stop = 5.0;
     ctrl_pos(0, 6.0f);
-    run(6.0);
+    double peak = 0;
+    for (int k = 0; k < 1200; k++) {
+        run(0.005);
+        peak = fmax(peak, fabs(g_duty[0]));
+    }
     s = st();
     check("stall at an early stop, no false breakaway", (s.fault & CF_STALL) && !(s.fault & CF_BREAKAWAY),
           "fault=0x%02x xs=%.3f xp=%.3f F=%.1fN", s.fault, s.x_shaft, s.x_plat, P.F);
+    check("stall reported only at the duty cap", peak > s_cfg.dmax - 0.02 && peak <= s_cfg.dmax + 1e-6,
+          "peak duty=%.2f", peak);
+
+    /* ---- 0.2 mm steps against a growing load with friction (force calibration on the bench,
+     * Dec 2026): the arm stopped a few hundredths short of a step at ~33 % duty and the stall
+     * guard fired. It must reach every step, then hold braked without hunting. ---- */
+    P.x_stop = 6.4;
+    ctrl_idle(0);
+    ctrl_clear(0);
+    ctrl_pos(0, 0.0f);
+    run(4.0);
+    P.skin = 1; P.xs = 0.5; P.ks = 3.0;
+    g_stiction = 0.28; g_fric_n = 0.04;
+    double worst = 0;
+    int rev_max = 0, faults = 0, braked = 1;
+    for (int k = 1; k <= 12; k++) {
+        float tgt = 0.2f * k;
+        ctrl_pos(0, tgt);
+        int rev = 0;
+        double dprev = 0;
+        for (int i = 0; i < 600; i++) {         /* 3 s per step */
+            run(0.005);
+            if (g_duty[0] != 0) {
+                rev += dprev != 0 && g_duty[0] * dprev < 0;
+                dprev = g_duty[0];
+            }
+        }
+        s = st();
+        worst = fmax(worst, fabs(s.x_shaft - tgt));
+        rev_max = rev > rev_max ? rev : rev_max;
+        faults |= s.fault;
+        braked &= g_brake[0];
+    }
+    check("0.2 mm steps against load + friction: reached", worst < 2 * s_cfg.deadband + 0.01 && !(faults & CF_STALL),
+          "worst error=%.3f mm fault=0x%02x F=%.1fN", worst, faults, P.F);
+    check("... then held braked, no hunting", rev_max <= 1 && braked, "reversals/step=%d braked=%d", rev_max, braked);
+    g_stiction = g_fric_n = 0;
+    P.skin = 0;
+    ctrl_pos(0, 0.0f);
+    run(4.0);
+    ctrl_clear(0);
 
     /* ---- waving: B and C borrow the calibration (and see the sensors) of A ---- */
     P.x_stop = 6.4;
@@ -635,7 +679,7 @@ int main(int argc, char **argv)
     ctrl_clear(0);
     ctrl_pos(0, 0.0f);
     run(4.0);
-    upload_force(0);
+    upload_force();
     s = st();
     check("force-only upload keeps shaft + platform", s.cal_shaft && s.cal_plat && s.cal_force,
           "cal=%d%d%d", s.cal_shaft, s.cal_plat, s.cal_force);
@@ -647,30 +691,21 @@ int main(int argc, char **argv)
     check("force 3.0 N from pressure", fabs(P.F_skin - 3.0) < 0.3 && s.fault == 0,
           "true=%.2fN est=%.2fN arm=%.2f fault=0x%02x", P.F_skin, s.f_est, P.x_arm, s.fault);
 
-    /* stretch estimate with a stiff structure (30 N/mm, 0.03 mm/N): informative only */
-    upload_force(1);
-    ctrl_force(0, 2.0f);
-    run(15.0);
+    /* a calibration stored before the stretch source was removed (f_src = 1, stretch table
+     * present): same layout, the force still comes from the pressure table */
+    s_cal[0].f_src = 1;
+    s_cal[0].fs_n = 2;
+    s_cal[0].fs_x[0] = 0; s_cal[0].fs_x[1] = 1; s_cal[0].fs_N[0] = 0; s_cal[0].fs_N[1] = 100;
+    run(0.5);
     s = st();
-    printf("[INFO] force 2.0 N from stretch, stiff 30 N/mm:         true=%.2fN est=%.2fN\n", P.F_skin, s.f_est);
-
-    /* compliant structure (3 N/mm, 0.33 mm/N): the stretch estimate must work */
-    ctrl_idle(0);
-    ctrl_clear(0);
-    P.kc = 3.0;
-    ctrl_param_set("brk", 3.0f);       /* normal stretch is now up to ~1.2 mm: breakaway threshold above it */
-    upload_force(1);
-    ctrl_force(0, 2.0f);
-    run(15.0);
-    s = st();
-    check("force 2.0 N from stretch, compliant 3 N/mm", fabs(P.F_skin - 2.0) < 0.4 && s.fault == 0,
-          "true=%.2fN est=%.2fN stretch=%.3fmm fault=0x%02x", P.F_skin, s.f_est, s.x_shaft - s.x_plat, s.fault);
-    P.kc = 30.0;
-    ctrl_param_set("brk", 1.0f);
+    check("old stored f_src=stretch: force from pressure", s.have_f && fabs(s.f_est - P.F_skin) < 0.4,
+          "true=%.2fN est=%.2fN", P.F_skin, s.f_est);
+    check("cal force refuses < 2 or > 16 points", ctrl_cal_force(0, 1) == ESP_ERR_INVALID_ARG &&
+          ctrl_cal_force(0, FT_MAX + 1) == ESP_ERR_INVALID_ARG, "");
     ctrl_idle(0);
     ctrl_clear(0);
 
-    upload_force(0);
+    upload_force();
     ctrl_param_set("fmax", 4.0f);
     ctrl_pos(0, 4.5f);
     run(8.0);
