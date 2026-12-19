@@ -32,7 +32,10 @@ the scale.
    is captured, and the scale reading (the weight of the rubber) is stored and subtracted.
 2. The branch steps down (default 0.2 mm). Each step waits for the rubber to settle (creep,
    default 3 s), then averages the device and the scale over the same time window. It stops at the force or pressure limit, then steps
-   back up (hysteresis).
+   back up (hysteresis). If the protection platform lifts first (more force than its magnets
+   hold), the device unwinds until it is back down; the run drops that step, waits for the
+   unwind, and steps back up from the last good step. The table then ends there, and the
+   result says so.
 3. One table is fitted, up to 16 points: mean DC of the 3 sensors (hPa) → N. The cord
    stretch `x_shaft − x_plat` is logged at each step too, but only for the breakaway
    threshold.

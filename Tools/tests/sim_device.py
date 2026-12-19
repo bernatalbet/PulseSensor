@@ -34,7 +34,8 @@ KC = 30.0                                   # cord/structure stiffness N/mm (str
 
 class SimDevice:
     def __init__(self, cord=True, tension_sign=-1, speed_rps_per_duty=0.8, seed=0, motor_dir=1,
-                 contact_mm=1.5, rubber_k=3.0, f_opt=(2.0, 2.5, 3.0), sticky_arm=False, friction=False):
+                 contact_mm=1.5, rubber_k=3.0, f_opt=(2.0, 2.5, 3.0), sticky_arm=False, friction=False,
+                 lift_force=None):
         self.cord = cord
         self.sticky = sticky_arm
         self.friction = friction
@@ -55,6 +56,8 @@ class SimDevice:
         self._pending_force = None
         self.contact = contact_mm
         self.rubber_k = rubber_k
+        self.lift_force = lift_force         # N: above it the protection platform lifts (breakaway)
+        self.unwinding = [0.0, 0.0, 0.0]     # breakaway flagged until this time (the device unwinds)
         self.f_opt = f_opt
         self.streaming = False
         self.on_sample = None
@@ -139,6 +142,14 @@ class SimDevice:
                 self.xa[i] = c
             if self.pr[i] is not None:
                 self._probe_slot(i)
+            if (self.lift_force is not None and self.target[i] is not None
+                    and self.true_force(BR[i]) > self.lift_force):
+                # as the firmware: breakaway flagged, the cord unwound until the platform is back
+                # on its magnets (here: off the rubber), then idle with the fault cleared
+                self.unwinding[i] = now + 0.5
+                self.target[i] = None
+                self.th[i] = (self.contact - 0.5) / 2.0 * self.wdir
+                self.xa[i] = self.contact - 0.5
 
     def _pulse(self, i, F):
         """Arterial pressure seen by sensor lane i (hPa): beat waveform x amplitude(F)."""
@@ -178,8 +189,9 @@ class SimDevice:
             s[f"{b}_xp"] = int((cord - (0.3 + F) / KC) * 100)
             s[f"{b}_f"] = int((F + self.rng.normal(0, 0.02)) * 100) if self.force_cal[bi] else -32768
             s[f"{b}_duty"] = 0
+            brk = time.monotonic() < self.unwinding[bi]
             s[f"{b}_mode"] = 1 if self.target[bi] is not None else 0
-            s[f"{b}_fault"] = 0
+            s[f"{b}_fault"] = 0x02 if brk else 0
         s["flags"] = 0
         self.seq += 1
         return Sample(s)

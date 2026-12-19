@@ -388,6 +388,9 @@ def upload(dev, branch: str, shaft: dict | None = None, plat: dict | None = None
 
 
 # ------------------------------------------------------------------------------ force
+FAULT_BREAKAWAY = 0x02                             # ctrl.h CF_BREAKAWAY (stream column <b>_fault)
+
+
 def _ctrl_status(dev, b: str) -> dict:
     r = dev.command("ctrl", timeout=3.0, check=False)
     for ln in r.lines:
@@ -421,7 +424,8 @@ def _run_force(self, b: str, step_mm: float, settle_s: float, avg_s: float, f_ma
     def check_fault():
         f = _ctrl_status(self.dev, b).get("fault", "-")
         if f not in ("-", ""):
-            hint = {"breakaway": "the normal cord stretch is above the threshold: raise it, ctrl set brk <mm>",
+            hint = {"breakaway": "the protection platform lifted and the unwind could not bring it back, or "
+                                 "the normal cord stretch is above the threshold (ctrl set brk <mm>)",
                     "stall": "the motor could not reach the position at the duty cap: ctrl set dmax, "
                              "or lower the stop force"}
             raise RuntimeError(f"fault '{f}' during the run" + "".join(
@@ -434,22 +438,54 @@ def _run_force(self, b: str, step_mm: float, settle_s: float, avg_s: float, f_ma
     self.log(f"scale at the start (subtracted): {f0:.3f} N")
     pts = []
 
+    def lifted(i0):
+        """The protection platform lifted during the step: the device flags a breakaway and
+        unwinds until it is back on its magnets (fault cleared then, branch idle), so look
+        at the stream, not only at the status afterwards."""
+        samples, _ = self.coll.snapshot()
+        return any(int(x.get(f"{b}_fault", 0)) & FAULT_BREAKAWAY for x in samples[i0:])
+
+    def wait_unwound(timeout=10.0):
+        """Until the device is done unwinding (breakaway no longer flagged in the stream)."""
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            self.sleep(0.2, b)
+            samples, _ = self.coll.snapshot()
+            if samples and not int(samples[-1].get(f"{b}_fault", 0)) & FAULT_BREAKAWAY:
+                return
+        check_fault()                              # latched (the unwind gave up): says why
+        raise RuntimeError("the platform did not come back down after lifting")
+
     def measure(pos, up):
+        """One step; None if the platform lifted (the point is not used)."""
+        i0 = self.coll.mark()
         self.cmd(f"ctrl {b} pos {pos:.3f}")
         self.sleep(settle_s, b)
         check_fault()
         p, sv = window(avg_s)
         f = read_force(avg_s)                      # same time window as the pressure
+        if lifted(i0):
+            self.log(f"x={pos:.2f} mm  platform lifted (cord unwound until it was back): point not used")
+            return None
         pts.append((p - p0, sv, f - f0, up))
         self.log(f"x={pos:.2f} mm  p={p - p0:7.2f} hPa  stretch={sv:.3f} mm  F={f - f0:.3f} N")
         return p - p0, f - f0
 
+    stopped_by = None
     try:
         positions, pos = [], 0.0
         while pos + step_mm <= travel - 0.2:
             pos += step_mm
+            m = measure(pos, True)
+            if m is None:
+                # more force than the platform magnets hold: the end of the range. Going on
+                # would only lift it again; release from the last good step instead.
+                stopped_by = f"platform lifted at {pos:.2f} mm"
+                self.log(f"stopping the press: {stopped_by}, releasing from the last good step")
+                wait_unwound()
+                break
             positions.append(pos)
-            p, f = measure(pos, True)
+            p, f = m
             if f >= f_max or p >= p_max:
                 break
         for pos in reversed([0.0] + positions[:-1]):
@@ -460,7 +496,8 @@ def _run_force(self, b: str, step_mm: float, settle_s: float, avg_s: float, f_ma
     arr = np.array([(a, s_, f, u) for a, s_, f, u in pts], dtype=object)
     res = calib.force_calibration(arr[:, 0].astype(float), arr[:, 1].astype(float),
                                   arr[:, 2].astype(float), arr[:, 3].astype(bool))
-    res.update({"branch": b, "step_mm": step_mm, "settle_s": settle_s, "travel_mm": travel})
+    res.update({"branch": b, "step_mm": step_mm, "settle_s": settle_s, "travel_mm": travel,
+                "stopped_by": stopped_by})
     return res
 
 

@@ -54,6 +54,31 @@ def test_force_cal_and_sweep():
     assert os.path.getsize(csv_path) > 10000
 
 
+def test_force_cal_platform_lifts():
+    """The protection platform lifts below the stop force (bench, Dec 2026: at ~3 N): the
+    device unwinds and goes idle. The run must take that as the end of the range and
+    release, not press again (it lifted 3 more times) and not keep the points measured
+    while it lifted."""
+    dev = SimDevice(cord=True, tension_sign=-1, contact_mm=1.5, rubber_k=3.0, lift_force=2.0)
+    coll = calrun.Collector()
+    dev.on_sample = coll
+    log = []
+    run = calrun.Runner(dev, coll, lambda m: (log.append(m), print(m)), threading.Event())
+    try:
+        read = lambda seconds: dev.true_force("A")
+        res = run.run_force("A", step_mm=0.2, settle_s=0.4, avg_s=0.3, f_max=5.0, p_max=1000, read_force=read)
+    finally:
+        dev.close()
+    lifts = [m for m in log if "platform lifted" in m and m.startswith("x=")]
+    assert len(lifts) == 1, lifts
+    assert res["stopped_by"] and "platform lifted" in res["stopped_by"]
+    assert 1.4 <= res["f_max_N"] <= 2.0, res["f_max_N"]      # last good step: lift at 2 N, 0.6 N per step
+    assert res["from_pressure"]["rms_N"] < 0.1
+    downs = [m for m in log if m.startswith("x=") and "hPa" in m]
+    assert downs[-1].startswith("x=0.00"), downs[-1]           # released all the way back up
+
+
 if __name__ == "__main__":
+    test_force_cal_platform_lifts()
     test_force_cal_and_sweep()
     print("ok")

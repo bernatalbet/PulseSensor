@@ -1268,7 +1268,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cf_step = QtWidgets.QDoubleSpinBox(minimum=0.05, maximum=1.0, value=0.1, singleStep=0.05, decimals=2, suffix=" mm")
         self.cf_settle = QtWidgets.QDoubleSpinBox(minimum=1.0, maximum=30, value=1.0, suffix=" s")
         self.cf_fmax = QtWidgets.QDoubleSpinBox(minimum=0.5, maximum=10, value=3.0, decimals=1, suffix=" N")
-        self.cf_pmax = QtWidgets.QDoubleSpinBox(minimum=10, maximum=2000, value=300, decimals=0, suffix=" hPa")
+        self.cf_pmax = QtWidgets.QDoubleSpinBox(minimum=10, maximum=2000, value=600, decimals=0, suffix=" hPa")
         self.scale_panel = ScalePanel(lambda: self.dev.port if self.dev else None)
         self.scale_panel.changed.connect(self._cal_buttons)
         f4.addRow(self.scale_panel)
@@ -1598,6 +1598,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cal_summary.setText(
             f"<b>Force {res.get('branch', '')}</b>: {res['points']} points, up to {res['f_max_N']:.2f} N<br>"
             f"from pressure: {desc(res.get('from_pressure'), 'hPa')}<br>"
+            + (f"<span style='color:#c80'>range ended early: {res['stopped_by']} (more force than its magnets "
+               f"hold); the table stops at {res['f_max_N']:.2f} N</span><br>" if res.get("stopped_by") else "")
             + (f"max cord stretch {res['max_stretch_mm']:.3f} mm -> breakaway threshold &gt; {brk:.2f} mm "
                f"(ctrl set brk; dashed line)<br>" if brk is not None else "")
             + f"<small>{path}</small>")
