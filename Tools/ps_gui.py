@@ -1230,10 +1230,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
         g1 = QtWidgets.QGroupBox("1. Shaft angle  (cord REMOVED)")
         f1 = QtWidgets.QFormLayout(g1)
-        self.cs_duty = QtWidgets.QSpinBox(minimum=10, maximum=95, value=80, suffix=" %")
-        self.cs_secs = QtWidgets.QDoubleSpinBox(minimum=3, maximum=60, value=8, suffix=" s")
+        self.cs_duty = QtWidgets.QSpinBox(minimum=10, maximum=95, value=95, suffix=" %")
+        self.cs_secs = QtWidgets.QDoubleSpinBox(minimum=4, maximum=60, value=8, suffix=" s")
         self.cs_both = QtWidgets.QCheckBox("both directions", checked=True)
         f1.addRow("Duty", self.cs_duty)
+        self.cs_secs.setToolTip("The fit needs the motor at a steady speed: spin-up, braking and speed dips\n"
+                                "are found in the data and not used (grey in the plots). Longer runs leave more.")
         f1.addRow("Run time per direction", self.cs_secs)
         f1.addRow(self.cs_both)
         self.btn_cs = QtWidgets.QPushButton("Run shaft calibration", clicked=self._cal_run_shaft)
@@ -1244,7 +1246,7 @@ class MainWindow(QtWidgets.QMainWindow):
         f2 = QtWidgets.QFormLayout(g2)
         f2.addRow(QtWidgets.QLabel("Start released (arm at the top), nothing under the\n"
                                    "sensor head, protection platform not lifted."))
-        self.cp_duty = QtWidgets.QSpinBox(minimum=20, maximum=60, value=60, suffix=" %")
+        self.cp_duty = QtWidgets.QSpinBox(minimum=20, maximum=80, value=60, suffix=" %")
         self.cp_duty.setToolTip("Base duty; on a friction stall the run retries with +10 % (up to +20 %)")
         self.cp_sign = QtWidgets.QComboBox()
         self.cp_sign.addItems(["-", "+"])          # rev 1: - winds the cord on all three branches
@@ -1265,7 +1267,7 @@ class MainWindow(QtWidgets.QMainWindow):
         f4.addRow(QtWidgets.QLabel("Needs shaft + platform on the device, and the force\nscale connected. Head starts above the rubber."))
         self.cf_step = QtWidgets.QDoubleSpinBox(minimum=0.05, maximum=1.0, value=0.2, singleStep=0.05, decimals=2, suffix=" mm")
         self.cf_settle = QtWidgets.QDoubleSpinBox(minimum=1.0, maximum=30, value=3.0, suffix=" s")
-        self.cf_fmax = QtWidgets.QDoubleSpinBox(minimum=0.5, maximum=30, value=6.0, decimals=1, suffix=" N")
+        self.cf_fmax = QtWidgets.QDoubleSpinBox(minimum=0.5, maximum=10, value=3.0, decimals=1, suffix=" N")
         self.cf_pmax = QtWidgets.QDoubleSpinBox(minimum=10, maximum=2000, value=300, decimals=0, suffix=" hPa")
         self.scale_panel = ScalePanel(lambda: self.dev.port if self.dev else None)
         self.scale_panel.changed.connect(self._cal_buttons)
@@ -1531,15 +1533,23 @@ class MainWindow(QtWidgets.QMainWindow):
             self.pl_nl.plot(lut_phi, res["lut_corr_deg"], pen=pg.mkPen("#d62728", width=2))
             if "_x" in res:                          # fresh run: raw data available
                 x, z = dec(res["_x"]), dec(res["_z"])
-                self.pl_xz.plot(x, z, pen=None, symbol="o", symbolSize=3, symbolBrush=PEN[1])
+                used = dec(np.asarray(res["_used"], bool)) if "_used" in res else np.ones(len(x), bool)
+                grey = pg.mkBrush(120, 120, 120)
+                self.pl_xz.plot(x[~used], z[~used], pen=None, symbol="o", symbolSize=3, symbolBrush=grey)
+                self.pl_xz.plot(x[used], z[used], pen=None, symbol="o", symbolSize=3, symbolBrush=PEN[1])
                 t = dec(res["_t"])
                 for i, k in enumerate("xyz"):
-                    self.pl_xyz.plot(t - t[0], dec(res["_" + k]), pen=PEN[i], name=k)
+                    v = dec(res["_" + k])
+                    self.pl_xyz.plot(t - t[0], np.where(used, v, np.nan), pen=PEN[i], name=k, connect="finite")
+                    self.pl_xyz.plot(t[~used] - t[0], v[~used], pen=None, symbol="o", symbolSize=2, symbolBrush=grey,
+                                     name="not steady (not used)" if i == 0 else None)
                 ph = np.degrees(dec(res["_phi"]))
                 self.pl_nl.plot(ph, dec(res["_err_deg"]), pen=None, symbol="o", symbolSize=2, symbolBrush=PEN[1])
                 self.pl_res.plot(ph, dec(res["_resid_deg"]), pen=None, symbol="o", symbolSize=2, symbolBrush=PEN[2])
             segs = "<br>".join(f"segment {s['segment']}: {s['turns']:+.2f} turns, {s['speed_rps']:+.3f} rev/s, "
-                               f"{s['backward_steps']:.1%} backward" for s in res["segments"])
+                               f"{s['backward_steps']:.1%} backward"
+                               + (f", steady {s['used_s']:.1f} of {s['run_s']:.1f} s in {s['pieces']} piece(s)"
+                                  if "used_s" in s else "") for s in res["segments"])
             e = res["ellipse"]
             self.cal_summary.setText(
                 f"<b>Shaft {res.get('branch', '')}</b><br>ellipse center ({e['xc']:.2f}, {e['zc']:.2f}) mT, "

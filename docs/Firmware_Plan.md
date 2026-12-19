@@ -102,9 +102,16 @@ older file): it sends `cal` commands for that part only (a platform table togeth
 shaft calibration it was made with); `cal <b> commit` validates and stores them in NVS.
 
 **Shaft (cord removed).** Constant duty, several turns, both directions, 200 Hz.
-Ellipse fit of (X, Z) → raw phase φ. The speed of each run, its offset and the
-non-linearity are fitted jointly. The 256-bin table is averaged over all turns. Runs with
-< 1 turn or a non-monotonic angle are rejected. Synthetic test: a 31° p-p non-linearity
+Ellipse fit of (X, Z) → raw phase φ. The whole motor run is recorded (device time) and
+only the steady parts are used (grey in the plots): the ends by full-turn times (the same
+raw φ starts and ends a turn, so the distortion cancels; within 0.25 % of the run's trend,
+which follows the fast turns: spin-up, braking and dips only slow it), dips in the middle
+by a > 1.5° step of the residual (mean over the turn after minus the turn before), where
+the run is split and the dip dropped. The speed (+ a slow drift) and offset of each steady
+piece and the non-linearity are fitted jointly. The 256-bin table is averaged over all
+turns. Runs with < 1 steady turn or a non-monotonic angle are rejected. The raw samples are
+saved as `<b>_shaft_<time>_raw.csv` next to the result (`calrun.refit_shaft_raw()` fits
+them again). Synthetic test: a 31° p-p non-linearity
 corrects to 0.25° rms.
 
 **Platform (cord attached, start at the top).** Top = least cord tension, the return

@@ -55,6 +55,48 @@ def test_shaft_correction_tracks_truth():
     assert np.ptp(smooth) < 3.0, np.ptp(smooth)      # systematic error
 
 
+def _shaft_run_real():
+    """As on the bench: each run starts from rest (spin-up, tau 0.35 s), the speed drifts
+    2 % over a run, the forward run has a short dip (friction spot), both runs brake."""
+    dt = 0.005
+    runs, th0, tt0 = [], 0.3, 0.0
+    for w0, dip in ((0.53, True), (-0.53, False)):
+        t = np.arange(0, 8, dt)
+        w = w0 * (1 - np.exp(-t / 0.35)) * (1 + 0.02 * t / 8)
+        w[t > 7.6] *= np.exp(-(t[t > 7.6] - 7.6) / 0.05)            # brake
+        if dip:
+            w *= 1 - 0.25 * np.exp(-((t - 4.0) / 0.12) ** 2)
+        th = th0 + np.cumsum(2 * np.pi * w) * dt
+        runs.append((tt0 + t, th))
+        th0, tt0 = th[-1], tt0 + 9
+    x1, z1 = _sensor(runs[0][1])
+    x2, z2 = _sensor(runs[1][1])
+    seg = np.r_[np.zeros(len(x1)), np.ones(len(x2))]
+    return (np.r_[runs[0][0], runs[1][0]], np.r_[x1, x2], np.r_[z1, z2], seg, np.r_[runs[0][1], runs[1][1]])
+
+
+def test_shaft_unsteady_parts_dropped():
+    t, x, z, seg, th = _shaft_run_real()
+    r = calib.shaft_calibration(t, x, z, seg)
+    res = np.asarray(r["_resid_deg"])
+    smooth = np.convolve(res, np.ones(21) / 21, "valid")
+    assert np.ptp(smooth) < 3.0, np.ptp(smooth)                       # no transient strand
+    s0, s1 = r["segments"]
+    assert s0["pieces"] == 2 and s1["pieces"] == 1, (s0, s1)          # split at the dip
+    assert abs(s0["speed_rps"] - 0.53) < 0.01 and abs(s1["speed_rps"] + 0.53) < 0.01, (s0, s1)
+    used = r["_used"]
+    assert not used[(seg == 0) & (t < 0.9)].any()                     # spin-up dropped
+    assert not used[(seg == 0) & (abs(t - 4.0) < 0.15)].any()         # the dip dropped
+    assert not used[(seg == 0) & (t > 7.65)].any()                    # braking dropped
+    assert used[(seg == 0) & (t > 1.5) & (t < 3.5)].all() and used[(seg == 1) & (t > 11) & (t < 16.5)].all()
+    est = np.unwrap(calib.apply_shaft(x[used], z[used], r))
+    d = np.degrees(est - th[used])
+    for s in (0, 1):                                                  # vs truth, per run
+        m = seg[used] == s
+        dd = np.convolve(d[m] - np.median(d[m]), np.ones(21) / 21, "valid")
+        assert np.max(np.abs(dd)) < 1.5, np.max(np.abs(dd))
+
+
 def test_platform():
     theta = np.r_[np.linspace(0, 183, 400), np.linspace(183, 0, 400)]
     mm = np.radians(theta) * 2

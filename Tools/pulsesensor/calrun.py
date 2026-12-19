@@ -110,6 +110,12 @@ class Runner:
 
     # -- shaft --------------------------------------------------------------------
     def run_shaft(self, b: str, duty: int, seconds: float, both: bool) -> dict:
+        """Free-running shaft (cord removed), one motor run per direction, each from rest.
+        The whole run is recorded (device time stamps); the fit keeps only the parts where
+        the shaft turns at a steady speed (no spin-up, braking or speed dips) and reports
+        how much that was. The raw samples are saved next to the result (save())."""
+        if seconds < 3.0:
+            raise ValueError("run time must be at least 3 s")
         self.coll.reset()
         prev = self.start_fast_stream()
         try:
@@ -117,13 +123,11 @@ class Runner:
             dirs = [(+1, "fwd"), (-1, "rev")] if both else [(+1, "fwd")]
             for sign, name in dirs:
                 self.log(f"shaft {b}: {name} {sign * duty}% for {seconds:.0f} s")
-                self.coll.phase = None
+                self.coll.phase = name                  # the whole run, spin-up and brake too
                 self.cmd(f"motor {b} {sign * duty} {int(seconds * 1000)}")
-                self.sleep(0.4, b)                      # spin-up: not used
-                self.coll.phase = name
-                self.sleep(seconds - 0.6, b)
+                self.sleep(seconds + 0.2, b)
                 self.coll.phase = None
-                self.sleep(0.6, b)                      # end of run + brake
+                self.sleep(0.4, b)                      # standing still before the next run
         finally:
             self.restore(prev, b)
         samples, labels = self.coll.snapshot()
@@ -137,6 +141,9 @@ class Runner:
         z = np.array([s[f"{b}s_z"] for s, _ in sel]) * kb
         seg = np.array([0 if lb == "fwd" else 1 for _, lb in sel])
         res = calib.shaft_calibration(t, x, z, seg)
+        for si in res["segments"]:
+            self.log(f"shaft {b}: run {si['segment']}: steady {si['used_s']:.1f} of {si['run_s']:.1f} s "
+                     f"({si['used_fraction']:.0%}, {abs(si['turns']):.1f} turns, {si['pieces']} piece(s))")
         res.update({"branch": b, "duty": duty, "_t": t, "_x": x, "_y": y, "_z": z, "_seg": seg})
         return res
 
@@ -525,7 +532,20 @@ def save(res: dict) -> str:
     path = os.path.join(CALIB_DIR, f"{res['branch']}_{res['type']}_{time.strftime('%Y%m%d_%H%M%S')}.json")
     with open(path, "w", encoding="utf-8") as f:
         json.dump(calib.to_json(res), f, indent=1)
+    if res.get("type") == "shaft" and "_t" in res:     # raw samples, to re-fit or inspect later
+        raw = np.column_stack([res["_t"], res["_x"], res["_y"], res["_z"], res["_seg"], res["_used"]])
+        np.savetxt(path[:-5] + "_raw.csv", raw, delimiter=",", fmt=["%.6f", "%.4f", "%.4f", "%.4f", "%d", "%d"],
+                   header="t_s,x_mT,y_mT,z_mT,run,used", comments="")
     return os.path.normpath(path)
+
+
+def refit_shaft_raw(path: str) -> dict:
+    """Shaft fit again from a saved *_shaft_*_raw.csv (e.g. after a change of the method)."""
+    d = np.loadtxt(path, delimiter=",", skiprows=1, ndmin=2)
+    t, x, y, z, seg = d[:, 0], d[:, 1], d[:, 2], d[:, 3], d[:, 4].astype(int)
+    res = calib.shaft_calibration(t, x, z, seg)
+    res.update({"_t": t, "_x": x, "_y": y, "_z": z, "_seg": seg})
+    return res
 
 
 def load_latest(branch: str, kind: str) -> tuple[dict | None, str | None]:
