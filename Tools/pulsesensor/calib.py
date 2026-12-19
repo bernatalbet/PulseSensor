@@ -402,21 +402,45 @@ def to_json(res: dict) -> dict:
 
 # ----------------------------------------------------------------------------- force
 FT_MAX = 16          # points per force table in the firmware
+P_CONTACT_HPA = 2.0  # steps below this pressure have no contact: not used for the fit
 
 
-def _monotonic_table(x: np.ndarray, f: np.ndarray, n_max: int = FT_MAX) -> tuple[np.ndarray, np.ndarray]:
-    """Table f(x) with strictly increasing x and non-decreasing f, at most n_max points
-    (averaged in equal-count groups along x)."""
-    o = np.argsort(x)
-    x, f = np.asarray(x, float)[o], np.asarray(f, float)[o]
-    groups = np.array_split(np.arange(len(x)), min(n_max, len(x)))
-    tx = np.array([x[g].mean() for g in groups if len(g)])
-    tf = np.array([f[g].mean() for g in groups if len(g)])
-    tf = np.maximum.accumulate(tf)
-    span = max(tx[-1] - tx[0], 1e-6)
-    for i in range(1, len(tx)):
-        tx[i] = max(tx[i], tx[i - 1] + span * 1e-3)
-    return tx, tf
+def _force_quadratic(p: np.ndarray, f: np.ndarray, up: np.ndarray, n_max: int = FT_MAX) -> dict | None:
+    """Pressure -> force: F = a*p + b*p^2 through (0, 0), least squares on the steps with
+    contact, pressing and releasing together. Steps without contact are left out: the
+    no-contact force is 0 by definition (zeroed pressure = 0 N), whatever the scale drifts to.
+
+    Sampled into the firmware table (straight lines between points): one point below zero on
+    the tangent F = a*p, so a zero that drifts negative (temperature) gives a small negative
+    force instead of a flat 0 that would cut the pulse; then (0, 0) and the curve up to the
+    highest pressure measured. The firmware extends the end segments in straight lines.
+    Falls back to a line through 0 if the parabola would not rise over the whole range."""
+    ok = np.isfinite(p) & np.isfinite(f) & (p > P_CONTACT_HPA)
+    if ok.sum() < 3 or np.ptp(f[ok]) < 0.2:
+        return None
+    pc, fc = p[ok], f[ok]
+    pmax = float(pc.max())
+    a, b = np.linalg.lstsq(np.c_[pc, pc ** 2], fc, rcond=None)[0]
+    model = "quadratic"
+    if not (a > 0 and a + 2 * b * pmax > 0):            # must rise from 0 to the top of the range
+        a, b, model = float(np.sum(pc * fc) / np.sum(pc * pc)), 0.0, "linear"
+    curve = lambda x: a * x + b * x * x
+    tx = np.r_[-0.1 * pmax, 0.0, np.linspace(0, pmax, n_max - 1)[1:]]
+    tf = np.r_[-0.1 * pmax * a, 0.0, curve(tx[2:])]
+    rms = float(np.sqrt(np.mean((curve(pc) - fc) ** 2)))
+    # hysteresis: at the same pressure, force pressing vs releasing (measured points)
+    hyst = None
+    u, d = up[ok], ~up[ok]
+    if u.sum() >= 2 and d.sum() >= 2:
+        lo, hi = max(pc[u].min(), pc[d].min()), min(pc[u].max(), pc[d].max())
+        if hi > lo:
+            g = np.linspace(lo, hi, 20)
+            fu = np.interp(g, np.sort(pc[u]), fc[u][np.argsort(pc[u])])
+            fd = np.interp(g, np.sort(pc[d]), fc[d][np.argsort(pc[d])])
+            hyst = float(np.max(np.abs(fu - fd)))
+    return {"x": tx.tolist(), "N": tf.tolist(), "model": model, "a": float(a), "b": float(b),
+            "rms_N": rms, "max_err_N": float(np.max(np.abs(curve(pc) - fc))), "hysteresis_N": hyst,
+            "sensitivity": float(a), "points_used": int(ok.sum())}
 
 
 def force_calibration(p_hpa, stretch_mm, force_n, going_up) -> dict:
@@ -430,29 +454,8 @@ def force_calibration(p_hpa, stretch_mm, force_n, going_up) -> dict:
     up = np.asarray(going_up, bool)
     res = {"type": "force", "points": int(len(f)), "f_max_N": float(f.max()) if len(f) else 0.0}
 
-    def evaluate(x, name):
-        ok = np.isfinite(x)
-        if ok.sum() < 3 or np.ptp(f[ok]) < 0.2:
-            res[name] = None
-            return
-        tx, tf = _monotonic_table(x[ok], f[ok])
-        pred = np.interp(x[ok], tx, tf)
-        rms = float(np.sqrt(np.mean((pred - f[ok]) ** 2)))
-        # hysteresis: same force reached going up vs down -> difference in x, expressed in N
-        hyst = None
-        if up[ok].sum() >= 2 and (~up[ok]).sum() >= 2:
-            fu, xu = f[ok][up[ok]], x[ok][up[ok]]
-            fd, xd = f[ok][~up[ok]], x[ok][~up[ok]]
-            grid = np.linspace(max(fu.min(), fd.min()), min(fu.max(), fd.max()), 10)
-            if grid[-1] > grid[0]:
-                xu_g = np.interp(grid, np.sort(fu), xu[np.argsort(fu)])
-                xd_g = np.interp(grid, np.sort(fd), xd[np.argsort(fd)])
-                sens = np.ptp(tf) / max(np.ptp(tx), 1e-9)             # N per unit x
-                hyst = float(np.max(np.abs(xu_g - xd_g)) * sens)
-        res[name] = {"x": tx.tolist(), "N": tf.tolist(), "rms_N": rms, "hysteresis_N": hyst,
-                     "sensitivity": float(np.ptp(tf) / max(np.ptp(tx), 1e-9))}
-
-    evaluate(p, "from_pressure")
+    res["from_pressure"] = _force_quadratic(p, f, up)
+    res["_contact"] = np.isfinite(p) & (p > P_CONTACT_HPA)
     if np.isfinite(st).any():
         res["max_stretch_mm"] = float(np.nanmax(st))
         res["suggested_brk_mm"] = float(np.nanmax(st) * 1.5 + 0.3)     # breakaway above normal stretch

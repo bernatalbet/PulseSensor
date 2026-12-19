@@ -462,7 +462,9 @@ static void estimate_force(br_t *r, const cal_data_t *c)
         return;
     }
     if (c->fp_n >= 2 && r->p0_ok) {
-        r->f_est = fmaxf(0.0f, interp_tab(c->fp_x, c->fp_N, c->fp_n, r->p_dc));
+        /* not limited to >= 0: a zero that drifts negative (temperature) must not cut the
+         * pulse flat; the table goes below 0 hPa on the tangent at the origin */
+        r->f_est = interp_tab(c->fp_x, c->fp_N, c->fp_n, r->p_dc);
         r->have_f = true;
     }
 }

@@ -36,13 +36,24 @@ the scale.
    hold), the device unwinds until it is back down; the run drops that step, waits for the
    unwind, and steps back up from the last good step. The table then ends there, and the
    result says so.
-3. One table is fitted, up to 16 points: mean DC of the 3 sensors (hPa) → N. The cord
-   stretch `x_shaft − x_plat` is logged at each step too, but only for the breakaway
-   threshold.
+3. `F = a·p + b·p²` through (0, 0) is fitted by least squares on the mean DC of the 3
+   sensors (hPa), pressing and releasing together, using only the steps with contact
+   (p > 2 hPa). The steps without contact are left out: zeroed pressure means 0 N by
+   definition, whatever the scale drifts to meanwhile. If the parabola would not rise over
+   the whole range, a straight line through 0 is used. The curve is sampled into the
+   firmware's 16-point table (straight lines between points, < 0.003 N from the curve):
+   one point below 0 on the tangent `F = a·p`, then (0, 0), then up to the highest
+   pressure measured. The firmware continues the end segments in straight lines and does
+   not limit the force to ≥ 0, so a zero that drifts negative (temperature) gives a small
+   negative force instead of cutting the pulse flat. The cord stretch `x_shaft − x_plat` is
+   logged at each step too, but only for the breakaway threshold.
 
 **Reading the result:**
-- *rms error* and *hysteresis* of the pressure table. On the bench (rev 1, branch B, Dec
-  2026): 0.07 N rms, up to ~0.4 N apart pressing vs releasing (rubber creep).
+- `a` (slope at 0, N/hPa), `b`, *rms* and *worst* error of the fit, and the *hysteresis*
+  (force pressing vs releasing at the same pressure). On the bench (rev 1, branch B, device
+  held on a stand over the load cell, Dec 2026): a = 0.0057 N/hPa, b = 6.7e-6 N/hPa², 0.032 N
+  rms, 0.07 N worst, 0.09 N hysteresis. The slope rises with the pressure (contact area grows
+  as the soft rubber is pressed); a straight line would be 0.11 N rms.
 - *Max cord stretch* and the *suggested breakaway threshold*: the breakaway guard must sit
   above the normal stretch at maximum force (`ctrl set brk <mm>`). Otherwise strong
   pressing looks like a breakaway. The stretch plot shows it as a dashed line.

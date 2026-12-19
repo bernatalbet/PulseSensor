@@ -700,6 +700,24 @@ int main(int argc, char **argv)
     s = st();
     check("old stored f_src=stretch: force from pressure", s.have_f && fabs(s.f_est - P.F_skin) < 0.4,
           "true=%.2fN est=%.2fN", P.F_skin, s.f_est);
+    /* zero drifted below 0 hPa (temperature): the force follows below 0 N, not cut flat */
+    {
+        static const float tx[3] = {-30, 0, 300}, tN[3] = {-0.15f, 0, 2.0f};
+        ctrl_cal_force(0, 3);
+        ctrl_cal_ftab(0, 0, tx, tN, 3);
+        char w2[200];
+        ctrl_cal_commit(0, w2, sizeof(w2));
+        ctrl_idle(0);
+        P.skin = 0;
+        run(1.0);
+        g_finger = -10;
+        run(0.5);
+        s = st();
+        check("negative zeroed pressure -> negative force", s.have_f && s.f_est < -0.03 && s.f_est > -0.07,
+              "p_dc=%.1f est=%.3fN", s.p_dc, s.f_est);
+        g_finger = 0;
+        run(0.5);
+    }
     check("cal force refuses < 2 or > 16 points", ctrl_cal_force(0, 1) == ESP_ERR_INVALID_ARG &&
           ctrl_cal_force(0, FT_MAX + 1) == ESP_ERR_INVALID_ARG, "");
     ctrl_idle(0);

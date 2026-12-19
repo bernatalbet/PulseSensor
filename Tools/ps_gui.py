@@ -1578,12 +1578,17 @@ class MainWindow(QtWidgets.QMainWindow):
             pl.clear()
         t = res.get("from_pressure")
         if t:
-            self.pl_fp.plot(t["x"], t["N"], pen=pg.mkPen("#d62728", width=2))
+            self.pl_fp.plot(t["x"], t["N"], pen=pg.mkPen("#d62728", width=2))      # the table the device uses
         for pl, xk in ((self.pl_fp, "_p"), (self.pl_fs, "_s")):
             if xk in res:
                 x, f, up = np.asarray(res[xk], float), np.asarray(res["_f"], float), np.asarray(res["_up"], bool)
-                pl.plot(x[up], f[up], pen=None, symbol="o", symbolSize=7, symbolBrush=PEN[1])
-                pl.plot(x[~up], f[~up], pen=None, symbol="o", symbolSize=7, symbolBrush=None, symbolPen=PEN[1])
+                used = np.asarray(res["_p"], float) > calib.P_CONTACT_HPA     # no contact: not in the fit
+                grey = pg.mkPen(120, 120, 120)
+                pl.plot(x[up & used], f[up & used], pen=None, symbol="o", symbolSize=7, symbolBrush=PEN[1])
+                pl.plot(x[~up & used], f[~up & used], pen=None, symbol="o", symbolSize=7, symbolBrush=None,
+                        symbolPen=PEN[1])
+                pl.plot(x[~used], f[~used], pen=None, symbol="x", symbolSize=6, symbolPen=grey,
+                        symbolBrush=None)
         if res.get("suggested_brk_mm") is not None:
             self.pl_fs.addItem(pg.InfiniteLine(res["suggested_brk_mm"], angle=90,
                                                pen=pg.mkPen("#d62728", width=1, style=QtCore.Qt.PenStyle.DashLine)))
@@ -1592,7 +1597,11 @@ class MainWindow(QtWidgets.QMainWindow):
             if not t:
                 return "-"
             h = t.get("hysteresis_N")
-            return (f"rms error {t['rms_N']:.3f} N, sensitivity {t['sensitivity']:.4f} N/{unit}, "
+            fit = (f"F = {t['a']:.5f}·p + {t['b']:.3g}·p² ({t['model']}, through 0; {t['points_used']} points "
+                   f"with contact, grey x = no contact, not used)<br>" if "a" in t else "")
+            return (fit + f"rms error {t['rms_N']:.3f} N"
+                    + (f" (worst {t['max_err_N']:.3f} N)" if "max_err_N" in t else "")
+                    + f", slope at 0: {t['sensitivity']:.4f} N/{unit}, "
                     f"hysteresis {('%.3f N' % h) if h is not None else '-'}")
         brk = res.get("suggested_brk_mm")
         self.cal_summary.setText(

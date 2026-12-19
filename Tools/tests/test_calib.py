@@ -108,6 +108,32 @@ def test_platform():
     assert p["hysteresis_mm"] < 0.2
 
 
+def test_force_quadratic_through_zero():
+    """Pressure -> force: quadratic through (0, 0), only the steps with contact; the scale
+    drifting during the steps without contact must not shift it (bench, Dec 2026)."""
+    a, b = 0.0057, 6.7e-6
+    p_up = np.r_[np.zeros(10), np.linspace(2.5, 375, 17)]
+    p_dn = np.r_[np.linspace(345, 4.5, 16), np.full(12, -0.6)]
+    p = np.r_[p_up, p_dn]
+    f = a * p + b * p * p
+    f[p <= 2] = np.r_[np.linspace(0, 0.015, 10), np.linspace(0.03, 0.09, 12)]     # drift, no contact
+    up = np.r_[np.ones(len(p_up), bool), np.zeros(len(p_dn), bool)]
+    res = calib.force_calibration(p, np.full(len(p), 0.1), f, up)
+    t = res["from_pressure"]
+    assert t["model"] == "quadratic" and abs(t["a"] - a) < 2e-4 and abs(t["b"] - b) < 1e-6, t
+    assert t["points_used"] == 33 and t["rms_N"] < 0.005
+    x, n = np.asarray(t["x"]), np.asarray(t["N"])
+    assert len(x) <= calib.FT_MAX and np.all(np.diff(x) > 0) and np.all(np.diff(n) > 0)
+    assert x[1] == 0 and n[1] == 0                                   # (0, 0) in the table
+    assert x[0] < 0 and abs(n[0] / x[0] - t["a"]) < 1e-9             # below 0: tangent, negative force
+    g = np.linspace(0, 375, 200)                                     # piecewise lines vs the curve
+    assert np.max(np.abs(np.interp(g, x, n) - (t["a"] * g + t["b"] * g * g))) < 0.003
+    # a parabola that would turn down inside the range: straight line through 0 instead
+    f2 = 0.01 * p - 2.5e-5 * p * p
+    t2 = calib.force_calibration(p, np.full(len(p), 0.1), f2, up)["from_pressure"]
+    assert t2["model"] == "linear" and t2["b"] == 0 and np.all(np.diff(t2["N"]) > 0)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

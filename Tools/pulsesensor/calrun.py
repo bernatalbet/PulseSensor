@@ -497,7 +497,10 @@ def _run_force(self, b: str, step_mm: float, settle_s: float, avg_s: float, f_ma
     res = calib.force_calibration(arr[:, 0].astype(float), arr[:, 1].astype(float),
                                   arr[:, 2].astype(float), arr[:, 3].astype(bool))
     res.update({"branch": b, "step_mm": step_mm, "settle_s": settle_s, "travel_mm": travel,
-                "stopped_by": stopped_by})
+                "stopped_by": stopped_by,
+                # raw steps (hPa, stretch mm, N, pressing), so the file can be refit later
+                "steps": [[round(float(a), 3), round(float(s_), 4), round(float(f), 4), bool(u)]
+                          for a, s_, f, u in pts]})
     return res
 
 
