@@ -964,6 +964,25 @@ static void cmd_cal(proto_io_t *io, int argc, char **argv)
             OK("%s\n", b);
         }
         return;
+    } else if (!strcasecmp(op, "shaft") && argc == 4 && !strcasecmp(argv[3], "show")) {
+        /* the stored shaft calibration, in the upload format: "lut <start> <32 values>" lines */
+        static int16_t lut[CTRL_SHAFT_LUT_N];
+        float ell[5];
+        e = ctrl_cal_shaft_get(br, ell, lut);
+        if (e != ESP_OK) {
+            ERR("cal", e == ESP_ERR_NOT_FOUND ? "no shaft calibration" : esp_err_to_name(e));
+            return;
+        }
+        for (int i = 0; i < CTRL_SHAFT_LUT_N; i += 32) {
+            int w = snprintf(b, sizeof(b), "lut %d", i);
+            for (int k = i; k < i + 32 && w < (int)sizeof(b); k++) {
+                w += snprintf(b + w, sizeof(b) - w, " %d", lut[k]);
+            }
+            proto_printf(io, "%s\n", b);
+        }
+        OK("shaft=1 xc=%.6f zc=%.6f a=%.6f b=%.6f rot=%.7f n=%d\n", ell[0], ell[1], ell[2], ell[3], ell[4],
+           CTRL_SHAFT_LUT_N);
+        return;
     } else if (!strcasecmp(op, "shaft") && argc >= 8) {
         e = ctrl_cal_shaft(br, strtof(argv[3], NULL), strtof(argv[4], NULL), strtof(argv[5], NULL),
                            strtof(argv[6], NULL), strtof(argv[7], NULL));
@@ -1032,7 +1051,7 @@ static const cmd_t s_cmds[] = {
     {"imu",    cmd_imu,    "read accelerometer / gyro"},
     {"sense",  cmd_sense,  "[stats [reset] | press <fs> <avg> | plane <shaft|plat> <off|xy|yz|xz> | magavg <n> | apply]"},
     {"ctrl",   cmd_ctrl,   "[<A|B|C|all> idle|pos <mm>|press <hPa>|force <N>|clear|rewind] | park | wave [<mm> [<s>]] | zero | guard on|off | wdt <ms> | set <p> <v>"},
-    {"cal",    cmd_cal,    "<A|B|C> show|clear|shaft ..|lut ..|plat ..|tab ..|force ..|fp ..|fs ..|commit (calibration upload)"},
+    {"cal",    cmd_cal,    "<A|B|C> show|clear|shaft show|shaft ..|lut ..|plat ..|tab ..|force ..|fp ..|fs ..|commit (calibration upload)"},
     {"ping",   cmd_ping,   "host keep-alive (control watchdog)"},
     {"motor",  cmd_motor,  "[<A|B|C|all> coast|brake|<duty%> [ms]] (jog auto-brakes)"},
     {"bat",    cmd_bat,    "[cal <dmm_mv>|cal reset] measure battery / calibrate"},

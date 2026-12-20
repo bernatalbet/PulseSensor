@@ -144,3 +144,8 @@ esp_err_t ctrl_cal_ftab(int b, int start, const float *x, const float *f, int n)
 esp_err_t ctrl_cal_commit(int b, char *why, size_t n);
 esp_err_t ctrl_cal_clear(int b);
 int       ctrl_cal_format(int b, char *buf, size_t n);
+/* The active shaft calibration, as uploaded: e = xc, zc, a, b, rot; lut in 0.01 deg. The host
+ * reads it back for the platform run, so that run needs no shaft file on the PC.
+ * ESP_ERR_NOT_FOUND: no shaft calibration. */
+#define CTRL_SHAFT_LUT_N 256
+esp_err_t ctrl_cal_shaft_get(int b, float e[5], int16_t lut[CTRL_SHAFT_LUT_N]);

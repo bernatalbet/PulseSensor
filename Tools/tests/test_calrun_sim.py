@@ -154,8 +154,77 @@ def test_tension_sign_required():
         dev.close()
 
 
+def _store_shaft(dev, shaft):
+    for ln in calrun.upload_lines("A", shaft):
+        assert dev.command(ln).ok, ln
+
+
+def test_device_shaft_roundtrip():
+    """What 'cal A shaft show' returns is what was uploaded, at upload precision."""
+    shaft = _shaft()
+    dev = SimDevice(cord=True)
+    try:
+        assert calrun.read_device_shaft(dev, "A") is None        # nothing stored yet
+        _store_shaft(dev, shaft)
+        got = calrun.read_device_shaft(dev, "A")
+    finally:
+        dev.close()
+    assert got["source"] == "device"
+    assert calrun.same_shaft(calrun.shaft_compact(got), calrun.shaft_compact(shaft))
+    x = np.linspace(-1, 1, 50)
+    a1 = calib.apply_shaft(30 * np.cos(x * 3), 30 * np.sin(x * 3), shaft)
+    a2 = calib.apply_shaft(30 * np.cos(x * 3), 30 * np.sin(x * 3), got)
+    assert np.max(np.abs(np.angle(np.exp(1j * (a1 - a2))))) < np.radians(0.02)
+
+
+def test_platform_with_device_shaft():
+    """Rev-1 polarity, no shaft file: the run reads the shaft from the device and finds the
+    winding direction from the run itself; the upload is the platform table only, and is
+    refused once the device's shaft calibration is different."""
+    dev = SimDevice(cord=False, motor_dir=-1)
+    try:
+        shaft = calib.to_json(_runner(dev).run_shaft("A", duty=60, seconds=6, both=True))
+    finally:
+        dev.close()
+    dev = SimDevice(cord=True, tension_sign=-1, motor_dir=-1)
+    try:
+        _store_shaft(dev, shaft)
+        p = _runner(dev).run_platform("A", duty=40, tension_sign=-1)
+        cord_end = dev._cord(0)
+        assert p["shaft_source"] == "device" and p["angle_sign"] == +1
+        assert abs(p["travel_mm"] - 6.4) < 0.5, p["travel_mm"]
+        assert abs(cord_end) < 0.3, cord_end
+        assert calrun.platform_shaft_check(dev, p) is None
+        lines = calrun.upload_lines("A", None, p)
+        assert not any(" shaft " in ln or " lut " in ln for ln in lines)
+        calrun.upload(dev, "A", None, p)
+        bad = calib.to_json(dict(shaft, lut_corr_deg=[v + 0.5 for v in shaft["lut_corr_deg"]]))
+        _store_shaft(dev, bad)
+        why = calrun.platform_shaft_check(dev, p)
+        print("refused as expected:", why)
+        assert why and "not the one" in why
+    finally:
+        dev.close()
+
+
+def test_platform_without_device_shaft():
+    dev = SimDevice(cord=True)
+    try:
+        _runner(dev).run_platform("A", 40, -1)
+    except RuntimeError as e:
+        print("refused as expected:", e)
+        assert "no shaft calibration" in str(e)
+    else:
+        raise AssertionError("must refuse without a shaft calibration")
+    finally:
+        dev.close()
+
+
 if __name__ == "__main__":
     test_tension_sign_required()
+    test_platform_without_device_shaft()
+    test_device_shaft_roundtrip()
+    test_platform_with_device_shaft()
     test_old_platform_file_refused()
     test_rev1_polarity_table_not_mirrored()
     test_wrong_sign_aborts_before_much_slack()

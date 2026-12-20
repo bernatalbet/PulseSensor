@@ -1335,8 +1335,9 @@ class MainWindow(QtWidgets.QMainWindow):
     def _cal_load_shaft(self, b):
         self.shaft_cal, path = calrun.load_latest(b, "shaft")
         self.shaft_path = path
-        self.cp_shaft_lbl.setText(f"shaft calibration: {path}" if path else
-                                  "shaft calibration: NO FILE on this PC (needed for the platform run)")
+        self.cp_shaft_lbl.setText(
+            "shaft calibration: read from the device when the run starts (no file needed)"
+            + (f"; backup for older firmware: {os.path.basename(path)}" if path else ""))
 
     @staticmethod
     def _hbox(*ws):
@@ -1401,18 +1402,25 @@ class MainWindow(QtWidgets.QMainWindow):
         b = self.cal_branch.currentText()
         sign = {"+": 1, "-": -1}[self.cp_sign.currentText()]
         self._cal_load_shaft(b)             # the files may have changed since the branch was chosen
-        d, sc = self.cp_duty.value(), self.shaft_cal
-        if not sc:
-            QtWidgets.QMessageBox.warning(
-                self, "Platform calibration", f"There is no shaft calibration file of branch {b} on this PC, and the "
-                f"platform run needs it.\n\nPut {b}_shaft_*.json back in\n{os.path.normpath(calrun.CALIB_DIR)}\n"
-                "or run the shaft calibration again (cord removed).\n\nThe calibration stored in the device is not affected.")
-            return
+        d, file_sc = self.cp_duty.value(), self.shaft_cal
         sf = os.path.basename(self.shaft_path) if getattr(self, "shaft_path", None) else None
 
         def fn(run):
+            # The shaft calibration the device uses; a file on this PC only for firmware that
+            # can't report it (no "cal <b> shaft show").
+            sc = calrun.read_device_shaft(run.dev, b)
+            if sc:
+                run.log(f"shaft calibration of {b}: read from the device")
+            elif file_sc:
+                sc = file_sc
+                run.log(f"the device did not report its shaft calibration (older firmware?): using {sf}")
+            else:
+                raise RuntimeError(f"branch {b}: the device has no shaft calibration (or its firmware is too old "
+                                   "to report it, and there is no shaft file on this PC). Run the shaft "
+                                   "calibration first (cord removed), or update the firmware")
             res = run.run_platform(b, d, sign, sc)
-            res["shaft_file"] = sf          # the platform table is only valid with this shaft cal
+            if sc is file_sc:
+                res["shaft_file"] = sf      # the platform table is only valid with this shaft cal
             return res
         self._cal_start("platform", fn)
 
@@ -1447,6 +1455,8 @@ class MainWindow(QtWidgets.QMainWindow):
         files = [path]
         if kind == "shaft":
             shaft = res
+        elif kind == "platform" and res.get("shaft_source") == "device":
+            plat = res                      # made with the device's own shaft: send the table only
         elif kind == "platform":
             sf = res.get("shaft_file")
             sp = os.path.join(calrun.CALIB_DIR, sf) if sf else None
@@ -1466,6 +1476,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
         def work():
             try:
+                if plat is not None and shaft is None:
+                    why = calrun.platform_shaft_check(dev, plat)
+                    if why:
+                        self.bridge.cal_log.emit(f"upload refused: {why}. Re-run the platform calibration.")
+                        return
                 st = calrun.upload(dev, b, shaft, plat, force)
                 self.bridge.cal_log.emit(f"uploaded {b}: {st}")
                 self.bridge.stored.emit()

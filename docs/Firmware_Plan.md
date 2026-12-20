@@ -98,8 +98,13 @@ inter-position timing analysis (transit time Cun→Chi ≈ 3–6 ms) has zero sk
 Host side: GUI **Calibration** tab → `pulsesensor/calrun.py` (procedure) and
 `pulsesensor/calib.py` (math). Results go to `Tools/calib/<branch>_<type>_<date>.json`.
 When a run ends the GUI offers to upload it (or **Open result...** + **Upload shown** for an
-older file): it sends `cal` commands for that part only (a platform table together with the
-shaft calibration it was made with); `cal <b> commit` validates and stores them in NVS.
+older file): it sends `cal` commands for that part only; `cal <b> commit` validates and
+stores them in NVS. The platform run reads the shaft calibration from the device
+(`cal <b> shaft show`: 8 lines `lut <start> <32 values in 0.01 deg>`, then
+`OK shaft=1 xc= zc= a= b= rot= n=256`), so no shaft file is needed on the PC; its upload sends
+the platform table only, after checking the device still holds that same shaft calibration.
+With firmware that can't report it, the GUI falls back to the newest shaft file on the PC and
+sends the table together with that shaft calibration.
 
 **Shaft (cord removed).** Constant duty, several turns, both directions, 200 Hz.
 Ellipse fit of (X, Z) → raw phase φ. The whole motor run is recorded (device time) and

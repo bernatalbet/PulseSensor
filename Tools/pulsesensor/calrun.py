@@ -164,8 +164,12 @@ class Runner:
                 self.dev.command(f"motor {b} brake", check=False)
                 raise RuntimeError("probe did not finish")
 
-    def run_platform(self, b: str, duty: int, tension_sign: int, shaft_cal: dict | None) -> dict:
+    def run_platform(self, b: str, duty: int, tension_sign: int, shaft_cal: dict | None = None) -> dict:
         """Arm travel calibration with the cord attached.
+
+        The shaft angle comes from the shaft calibration stored in the device (read_device_shaft),
+        unless one is given (older firmware can't report it: the shaft file on this PC). The
+        direction the angle moves while winding is measured in the down sweep.
 
         Start: arm at the top (least cord tension, return magnets holding it up), cord just
         taut. The cord is held on the spool by friction: slack can make it slip off, so the
@@ -184,8 +188,11 @@ class Runner:
         if tension_sign not in (1, -1):
             raise ValueError("tension direction must be given (+ or -)")
         if not shaft_cal:
-            raise ValueError("needs the shaft calibration (the firmware probe tracks the shaft angle)")
-        A = tension_sign * motor_dir(shaft_cal)       # calibrated-angle direction while winding
+            shaft_cal = read_device_shaft(self.dev, b)
+            if not shaft_cal:
+                raise RuntimeError(f"branch {b} has no shaft calibration on the device: run the shaft "
+                                   "calibration first (cord removed)")
+            self.log(f"shaft calibration of {b}: read from the device")
         self.coll.reset()
         prev = self.start_fast_stream()
         kb, _ = self.scales()
@@ -295,10 +302,24 @@ class Runner:
 
         samples, labels = self.coll.snapshot()
         ang = np.unwrap(np.radians(shaft_angle_deg(samples, b, kb, shaft_cal, self.scales()[1])))
-        theta = np.degrees(ang) * A                       # + = cord wound
         mask = np.array([lb == "down" for lb in labels])
         if mask.sum() < 50:
             raise RuntimeError("not enough down-sweep samples")
+        # Direction the calibrated angle moves while winding, from the down sweep itself (it
+        # only winds). The motor polarity and the magnet orientation are independent.
+        turned = float(np.degrees(ang[mask][-1] - ang[mask][0]))
+        if abs(turned) < 20.0:
+            raise RuntimeError(f"the shaft turned only {turned:.0f} deg during the down sweep")
+        A = 1 if turned > 0 else -1
+        if shaft_cal.get("segments"):                     # a shaft file also knows it: cross-check
+            try:
+                expect = tension_sign * motor_dir(shaft_cal)
+                if expect != A:
+                    self.log(f"note: the shaft file predicts angle direction {expect:+d}, measured {A:+d} "
+                             "(using the measured one)")
+            except ValueError:
+                pass
+        theta = np.degrees(ang) * A                       # + = cord wound
         B = np.array([[s[f"{b}p_x"], s[f"{b}p_y"], s[f"{b}p_z"]] for s in samples], float) * kb
         bm = np.linalg.norm(B[mask], axis=1)
         if bm[-20:].mean() > bm[:20].mean() + 1.0:
@@ -309,8 +330,71 @@ class Runner:
         top_unw = res["theta0_deg"] * A                     # theta = A * unwrapped angle
         res.update({"branch": b, "tension_sign": tension_sign, "angle_sign": A, "duty": duty,
                     "top_angle_deg": float((top_unw + 180.0) % 360.0 - 180.0),
-                    "shaft_angle_source": "calibrated"})
+                    "shaft_angle_source": "calibrated",
+                    "shaft_source": shaft_cal.get("source", "file"),
+                    # the shaft calibration this table belongs to, as the device holds it
+                    "shaft_used": shaft_compact(shaft_cal)})
         return res
+
+
+SHAFT_LUT_N = 256                                  # ctrl.h CTRL_SHAFT_LUT_N
+
+
+def lut_centers() -> np.ndarray:
+    """Bin centers of the shaft table, as in calib.shaft_calibration and the firmware."""
+    w = 2 * np.pi / SHAFT_LUT_N
+    return -np.pi + (np.arange(SHAFT_LUT_N) + 0.5) * w
+
+
+def read_device_shaft(dev, b: str) -> dict | None:
+    """The shaft calibration stored in the device (cal <b> shaft show), in the same form as a
+    shaft file (enough for apply_shaft). None: the device has none, or its firmware can't
+    report it."""
+    r = dev.command(f"cal {b} shaft show", timeout=3.0, check=False)
+    if not r.ok:
+        return None
+    lut: list[int | None] = [None] * SHAFT_LUT_N
+    for ln in r.lines:
+        p = ln.split()
+        if len(p) >= 3 and p[0] == "lut":
+            start = int(p[1])
+            for k, v in enumerate(p[2:]):
+                if 0 <= start + k < SHAFT_LUT_N:
+                    lut[start + k] = int(v)
+    kv = r.kv()
+    if any(v is None for v in lut) or not all(k in kv for k in ("xc", "zc", "a", "b", "rot")):
+        raise RuntimeError(f"cal {b} shaft show: incomplete answer")
+    return {"type": "shaft", "source": "device", "branch": b,
+            "ellipse": {k: float(kv[k]) for k in ("xc", "zc", "a", "b", "rot")},
+            "lut_phi_rad": lut_centers().tolist(),
+            "lut_corr_deg": [v / 100.0 for v in lut]}
+
+
+def shaft_compact(shaft_cal: dict) -> dict:
+    """A shaft calibration as the device stores it (upload precision): to tell whether the
+    device still holds the one a platform table was made with."""
+    e = shaft_cal["ellipse"]
+    lut = np.clip(np.round(np.asarray(shaft_cal["lut_corr_deg"], float) * 100), -32767, 32767).astype(int)
+    return {"ellipse": [round(float(e[k]), 5) for k in ("xc", "zc", "a", "b", "rot")], "lut_cdeg": lut.tolist()}
+
+
+def same_shaft(a: dict, b: dict) -> bool:
+    return (a["lut_cdeg"] == b["lut_cdeg"] and
+            all(abs(x - y) <= 2e-5 for x, y in zip(a["ellipse"], b["ellipse"])))
+
+
+def platform_shaft_check(dev, plat: dict) -> str | None:
+    """A platform table made with the device's shaft calibration may only go to a device that
+    still holds that calibration. None = fine, else the reason."""
+    b = plat.get("branch", "?")
+    cur = read_device_shaft(dev, b)
+    if cur is None:
+        return f"the device has no shaft calibration on branch {b}, or its firmware can't report it"
+    if not same_shaft(shaft_compact(cur), plat["shaft_used"]):
+        return (f"the shaft calibration of branch {b} on the device is not the one this platform "
+                "calibration was made with (another device, or the shaft was calibrated again): re-run "
+                "the platform calibration")
+    return None
 
 
 def motor_dir(shaft_cal: dict) -> int:

@@ -54,6 +54,8 @@ class SimDevice:
         self.target = [None, None, None]     # cord mm when under ctrl
         self.force_cal = [False, False, False]
         self._pending_force = None
+        self.shaft_dev = [None, None, None]  # committed shaft cal: (ellipse floats, lut ints)
+        self._pending_shaft = {}             # branch -> [ellipse, lut]
         self.contact = contact_mm
         self.rubber_k = rubber_k
         self.lift_force = lift_force         # N: above it the protection platform lifts (breakaway)
@@ -259,6 +261,25 @@ class SimDevice:
                 return Reply(True, "")
             if a[0] == "cal":
                 i = BR.index(a[1])
+                if a[2:] == ["shaft", "show"]:
+                    if self.shaft_dev[i] is None:
+                        return Reply(False, "cal no shaft calibration")
+                    ell, lut = self.shaft_dev[i]
+                    lines = [f"lut {k} " + " ".join(str(v) for v in lut[k:k + 32]) for k in range(0, 256, 32)]
+                    xc, zc, ea, eb, rot = ell
+                    return Reply(True, f"shaft=1 xc={xc:.6f} zc={zc:.6f} a={ea:.6f} b={eb:.6f} "
+                                       f"rot={rot:.7f} n=256", lines)
+                if a[2] == "shaft" and len(a) >= 8:
+                    self._pending_shaft[i] = [[float(v) for v in a[3:8]], [None] * 256]
+                elif a[2] == "lut" and i in self._pending_shaft:
+                    k0 = int(a[3])
+                    for k, v in enumerate(a[4:]):
+                        self._pending_shaft[i][1][k0 + k] = int(v)
+                elif a[2] == "commit" and i in self._pending_shaft:
+                    ell, lut = self._pending_shaft.pop(i)
+                    if None in lut:
+                        return Reply(False, "cal incomplete lut")
+                    self.shaft_dev[i] = (ell, lut)
                 if a[2:4] == ["force", "off"]:
                     self.force_cal[i] = False
                 elif a[2] == "force":

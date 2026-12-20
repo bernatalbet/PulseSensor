@@ -1403,6 +1403,30 @@ esp_err_t ctrl_cal_clear(int b)
     return ESP_OK;
 }
 
+_Static_assert(CTRL_SHAFT_LUT_N == LUT_N, "ctrl.h LUT size");
+
+esp_err_t ctrl_cal_shaft_get(int b, float e[5], int16_t lut[CTRL_SHAFT_LUT_N])
+{
+    if (b < 0 || b >= NUM_BRANCHES) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_err_t err = ESP_OK;
+    portENTER_CRITICAL(&s_mux);                 /* one consistent copy (a commit may replace it) */
+    const cal_data_t *c = &s_cal[b];
+    if (!c->shaft_ok) {
+        err = ESP_ERR_NOT_FOUND;
+    } else {
+        e[0] = c->xc;
+        e[1] = c->zc;
+        e[2] = c->a;
+        e[3] = c->b;
+        e[4] = c->rot;
+        memcpy(lut, c->lut, sizeof(c->lut));
+    }
+    portEXIT_CRITICAL(&s_mux);
+    return err;
+}
+
 int ctrl_cal_format(int b, char *buf, size_t n)
 {
     if (b < 0 || b >= NUM_BRANCHES) {
