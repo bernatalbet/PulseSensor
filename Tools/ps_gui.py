@@ -131,11 +131,40 @@ def artery_text(g: np.ndarray, pos: float) -> str:
     return f"artery {pos:+.1f} mm ({which}: pad tilting)"
 
 
-def live_plot(gl, **kw):
-    """Streaming plot: draw only what is visible, at most ~2 points per pixel column."""
+AXIS_W = 56             # px of the left axis of a live plot (fits tick labels like "-1234.5")
+AXIS_LABEL_W = 20       # px more when the axis has a label (e.g. "hPa")
+
+
+def title_sets_no_width(label):
+    """pyqtgraph makes a title's text width the minimum and preferred width of its plot, so a
+    title that changes length (live values) resizes the layout column and squeezes the plots
+    beside it. Keep only its height: the text is centred and may run past the plot if too long."""
+    orig = label.updateMin
+
+    def update_min():
+        orig()
+        label.setMinimumWidth(0)
+        for k, (_, h) in list(label._sizeHint.items()):      # pyqtgraph 0.14 internals
+            if k != QtCore.Qt.SizeHint.MaximumSize:
+                label._sizeHint[k] = (0, h)
+        label.updateGeometry()
+
+    label.updateMin = update_min
+    update_min()
+
+
+def live_plot(gl, ylabel: str | None = None, **kw):
+    """Streaming plot: draw only what is visible, at most ~2 points per pixel column.
+    Its size does not follow its content, so the layout stays put while values change: the
+    title (live text) sets no width, and the left axis has a fixed width (left to itself it
+    sizes to the widest tick label, "98" -> "100")."""
     p = gl.addPlot(**kw)
+    title_sets_no_width(p.titleLabel)
     p.setClipToView(True)
     p.setDownsampling(auto=True, mode="peak")    # peak keeps the pulse extremes
+    if ylabel:
+        p.setLabel("left", ylabel)
+    p.getAxis("left").setWidth(AXIS_W + (AXIS_LABEL_W if ylabel else 0))
     return p
 
 
@@ -593,9 +622,7 @@ class MainWindow(QtWidgets.QMainWindow):
         for r, b in enumerate(BRANCHES):
             for i in range(3):
                 ln = f"{b}{i + 1}"
-                p = live_plot(gl, row=r, col=i, title=ln)
-                if i == 0:
-                    p.setLabel("left", "hPa")
+                p = live_plot(gl, ylabel="hPa" if i == 0 else None, row=r, col=i, title=ln)
                 p.showGrid(x=True, y=True, alpha=0.3)
                 if first is None:
                     first = p
@@ -641,8 +668,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.u_curves, self.u_plots, self.u_title_t = {}, {}, 0.0
         first = None
         for r, br in enumerate(BRANCHES):
-            p = live_plot(gl, row=r, col=0, title=br)
-            p.setLabel("left", "hPa")
+            p = live_plot(gl, ylabel="hPa", row=r, col=0, title=br)
             p.showGrid(x=True, y=True, alpha=0.3)
             if first is None:
                 first = p
@@ -650,8 +676,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 p.setXLink(first)
             self.u_plots[br] = p
             self.u_curves[f"{br}_pulse"] = p.plot(pen=pg.mkPen(PEN[r], width=1))
-        pp = live_plot(gl, row=0, col=1, rowspan=3, title="Artery position across each branch")
-        pp.setLabel("left", "mm  (sensor 1 → sensor 3)")
+        pp = live_plot(gl, ylabel="mm  (sensor 1 → sensor 3)", row=0, col=1, rowspan=3,
+                       title="Artery position across each branch")
         pp.showGrid(x=True, y=False, alpha=0.3)
         pp.setXLink(first)
         pp.setYRange(-1.5 * PITCH_MM, 1.5 * PITCH_MM)
