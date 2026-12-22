@@ -14,8 +14,6 @@ PARAMS = {
     "dmax": "highest duty the control uses",
     "slew": "duty change per 5 ms",
     "deadband": "position error that is ignored (mm)",
-    "kpress": "pressure loop gain (mm/s per hPa)",
-    "vmax": "fastest target motion in Press / Force (mm/s)",
     "slack": "cord slack that triggers a re-tension (mm)",
     "brk": "cord stretch treated as a breakaway (mm)",
     "pmax": "pressure guard: zeroed pressure (hPa)",
@@ -24,8 +22,15 @@ PARAMS = {
     "stall_duty": "stall guard during relief: from this duty on (positioning: at dmax)",
     "stall_deg": "stall guard: less motion than this per 100 ms (deg)",
     "stall_ms": "stall guard: for this long (ms)",
-    "kforce": "force loop gain (mm/s per N)",
     "fmax": "force guard (N)",
+    "sfrac": "Press / Force: fast approach until this fraction of the change",
+    "sgain": "Press / Force: fraction of each step the measured stiffness asks for",
+    "settle": "Press / Force: braked this long after each move before reading (s)",
+    "stol": "Press / Force: tolerance, fraction of the target",
+    "sstep": "Press / Force: largest step (mm)",
+    "track": "Press / Force: 1 = correct slow drifts while holding (small pulses), 0 = never move",
+    "htau": "Press / Force: while holding, the value is averaged this long (s)",
+    "hstep": "Press / Force: largest change one hold correction makes (fraction of the target)",
 }
 LIVE = [("mode", "Mode"), ("fault", "Fault"), ("xs", "Shaft position (mm)"), ("xp", "Platform position (mm)"),
         ("target", "Target (mm)"), ("p_dc", "Pressure above reference (hPa)"), ("force", "Force (N)"),
@@ -175,7 +180,7 @@ class StatusPanel(QtWidgets.QDialog):
             self.head.setText(f"<b style='color:{GREEN}'>✔ Fully calibrated: everything works.</b>")
         for c, b in enumerate(BRANCHES, 1):
             k = h["cal"][b]
-            extra = {"platform": f"{k.get('travel_mm', '?')} mm", "force": f"from {k.get('src', '?')}"}
+            extra = {"platform": f"{k.get('travel_mm', '?')} mm"}
             for r, key in enumerate(("shaft", "platform", "force")):
                 ok = k.get(key) == "1"
                 txt = ("✔ " + extra.get(key, "done")) if ok else "✖ missing"

@@ -18,12 +18,24 @@ static double g_finger;         /* extra pressure on the sensors, hPa */
 static int g_jam;               /* the motor does not turn */
 static double g_xp_off;         /* arm sensor offset, mm (seen near the bottom on B: +0.3) */
 static int32_t g_zero;          /* stored pressure zero, LSB */
+static double g_pulse = 2.0;    /* pulse amplitude, hPa */
+static double g_pulse_rel;      /* ... plus this fraction of the skin pressure (the pulse grows with it) */
 
 /* ---------------------------------------------------------------- stubs */
 static float g_duty[3];
 static int g_brake[3];
-esp_err_t motor_set_duty(int m, float d) { g_duty[m] = d; g_brake[m] = 0; return ESP_OK; }
-esp_err_t motor_brake(int m) { g_duty[m] = 0; g_brake[m] = 1; return ESP_OK; }
+static int64_t g_jog_until[3];  /* motor_jog: brake at this time */
+static int g_jogs;              /* pulses sent on branch A */
+esp_err_t motor_set_duty(int m, float d) { g_duty[m] = d; g_brake[m] = 0; g_jog_until[m] = 0; return ESP_OK; }
+esp_err_t motor_brake(int m) { g_duty[m] = 0; g_brake[m] = 1; g_jog_until[m] = 0; return ESP_OK; }
+esp_err_t motor_jog(int m, float d, uint32_t ms)
+{
+    g_duty[m] = d;
+    g_brake[m] = 0;
+    g_jog_until[m] = g_now_us + (int64_t)ms * 1000;
+    g_jogs += m == 0;
+    return ESP_OK;
+}
 bool motor_is_enabled(void) { return true; }
 motor_state_t motor_get_state(int m, float *d) { if (d) *d = g_duty[m]; return g_brake[m] ? MOTOR_BRAKE : MOTOR_DRIVE; }
 float lps28_lsb_per_hpa(void) { return 2048.0f; }
@@ -45,6 +57,7 @@ static struct {
     double x_stop;          /* bottom stop, mm */
     int skin;
     double xs, ks;          /* skin contact position, stiffness N/mm */
+    double ks2;             /* stiffening: + ks2 * depth^2, N/mm^2 */
     double hold;            /* < 0: off; else the arm cannot rise above this (held down) */
     double lift;            /* protection platform lift, mm */
     double x_arm, F, F_skin;
@@ -71,8 +84,14 @@ static void plant_solve(void)
     F = F_RET;
     x = x_eff - F / KC;
     if (P.skin && x > P.xs) {
-        F = (F_RET + P.ks * (x_eff - P.xs)) / (1 + P.ks / KC);
-        x = x_eff - F / KC;
+        /* cord force = return magnet + skin: KC (x_eff - x) = F_RET + ks d + ks2 d^2, d = x - xs */
+        double lo = P.xs, hi = x;
+        for (int i = 0; i < 50; i++) {
+            double m = 0.5 * (lo + hi), d = m - P.xs;
+            if (KC * (x_eff - m) > F_RET + P.ks * d + P.ks2 * d * d) lo = m; else hi = m;
+        }
+        x = 0.5 * (lo + hi);
+        F = KC * (x_eff - x);
     }
     if (x > P.x_stop) {
         x = P.x_stop;
@@ -83,9 +102,14 @@ static void plant_solve(void)
     }
     P.x_arm = x;
     P.F = F;
-    P.F_skin = (P.skin && x > P.xs) ? P.ks * (x - P.xs) : 0;
+    {
+        double d = x - P.xs;
+        P.F_skin = (P.skin && d > 0) ? P.ks * d + P.ks2 * d * d : 0;
+    }
 }
 
+static double g_tau_m;          /* motor speed lag, s (0: none) */
+static double g_w;              /* motor speed state, rad/s */
 static double g_stiction;       /* duty below which the motor does not turn */
 static double g_fric_n;         /* ... plus this much duty per N of cord force (gearbox friction under load) */
 static double g_vup;            /* > 0: the arm rises at most this fast (mm/s), the cord goes loose */
@@ -95,12 +119,16 @@ static void plant_step(double dt)
     static double arm_prev;
     plant_solve();
     double d = g_jam || fabs(g_duty[0]) < g_stiction + g_fric_n * P.F ? 0 : g_duty[0];
-    if (d != 0) {
-        double w = W_FREE * d;
-        if (TS * d > 0) {                           /* winding against the cord force */
-            double f = 1 - P.F / (FS * fabs(d));
-            w *= f > 0 ? f : 0;
-        }
+    double w = W_FREE * d;
+    if (d != 0 && TS * d > 0) {                     /* winding against the cord force */
+        double f = 1 - P.F / (FS * fabs(d));
+        w *= f > 0 ? f : 0;
+    }
+    if (g_tau_m > 0) {                              /* speeds up / stops with a lag (braked: 3x faster) */
+        g_w += (w - g_w) * fmin(1.0, dt / (d != 0 ? g_tau_m : g_tau_m / 3));
+        w = g_w;
+    }
+    if (w != 0) {
         double cord0 = WD * P.th * 2.0;
         P.th += MDIR * w * dt;
         double rel = cord0 - WD * P.th * 2.0;
@@ -123,7 +151,7 @@ static void make_sample(sense_sample_t *s)
     memset(s, 0, sizeof(*s));
     const double t = g_now_us / 1e6;
     /* pressure: skin force -> 20 hPa/N, plus a 1.2 Hz pulse */
-    double p_rel = g_finger + 20.0 * P.F_skin + 2.0 * sin(2 * M_PI * 1.2 * t);
+    double p_rel = g_finger + 20.0 * P.F_skin + (g_pulse + g_pulse_rel * 20.0 * P.F_skin) * sin(2 * M_PI * 1.2 * t);
     for (int l = 0; l < 9; l++) {
         double pr = (l < 3) ? p_rel : 0;
         s->p_abs[l] = (int32_t)((1013.0 + pr + 0.05 * nrm()) * 2048.0);
@@ -154,6 +182,11 @@ static void run(double seconds)
         for (int i = 0; i < 5; i++) {
             plant_step(0.001);
             g_now_us += 1000;
+            for (int m = 0; m < 3; m++) {
+                if (g_jog_until[m] && g_now_us >= g_jog_until[m]) {
+                    motor_brake(m);
+                }
+            }
         }
         sense_sample_t s;
         make_sample(&s);
@@ -223,6 +256,42 @@ static void upload_force(void)
     run(0.2);
     ctrl_clear(0);     /* holding up to ~8 N on the skin while recording the table may flag a
                         * stall (by design); the force tests check faults of force control only */
+}
+
+/* ---- press / force: how fast the true value gets there and stays (Dec 2026: the old
+ * target-creeping loop took > 15 s on the device). truth(): true pressure or force. ---- */
+typedef struct {
+    double reach;       /* s until the true value entered +-tol for good, < 0: never */
+    double peak;        /* highest true value */
+    int starts;         /* motor starts (braked -> driven) */
+    int starts_after;   /* ... after reaching */
+} seek_res_t;
+
+static double truth_p(void) { return 20.0 * P.F_skin; }
+static double truth_f(void) { return P.F_skin; }
+
+static seek_res_t seek_run(double secs, double target, double tol, double (*truth)(void))
+{
+    seek_res_t r = {.reach = -1};
+    int was_driving = 0, k_reach = -1;
+    for (int k = 0; k < (int)(secs * 200); k++) {
+        run(0.005);
+        double v = truth();
+        r.peak = fmax(r.peak, v);
+        if (fabs(v - target) <= tol) {
+            if (k_reach < 0) k_reach = k;
+        } else {
+            k_reach = -1;
+        }
+        int drv = !g_brake[0] && g_duty[0] != 0;
+        if (drv && !was_driving) {
+            r.starts++;
+            r.starts_after += k_reach >= 0;
+        }
+        was_driving = drv;
+    }
+    r.reach = k_reach >= 0 ? k_reach * 0.005 : -1;
+    return r;
 }
 
 static void load_cal_ex(const char *path, int only_shaft)
@@ -599,13 +668,16 @@ int main(int argc, char **argv)
     g_finger = 0;
     run(1.0);
 
-    /* ---- press beyond what the arm can reach: the target does not run away ---- */
+    /* ---- press beyond what the arm can reach (blocked): it stops pushing and holds there,
+     * the target does not run away ---- */
     P.x_stop = 3.0; P.skin = 0;
     ctrl_press(0, 500.0f);
     run(6.0);
     s = st();
-    check("press unreachable: target stays near the arm", s.x_target - s.x_shaft < 0.31 && s.mode == CTRL_PRESS,
-          "target=%.2f xs=%.2f mode=%s fault=0x%02x", s.x_target, s.x_shaft, ctrl_mode_name(s.mode), s.fault);
+    check("press unreachable: holds where blocked, flagged", fabs(s.x_target - s.x_shaft) < 0.31 &&
+          s.mode == CTRL_PRESS && (s.fault & CF_STALL) && fabs(g_duty[0]) < 0.02,
+          "target=%.2f xs=%.2f duty=%.2f mode=%s fault=0x%02x", s.x_target, s.x_shaft, g_duty[0],
+          ctrl_mode_name(s.mode), s.fault);
     ctrl_pos(0, 1.0f);
     run(3.0);
     s = st();
@@ -732,6 +804,137 @@ int main(int argc, char **argv)
           "fault=0x%02x mode=%s true=%.2fN", s.fault, ctrl_mode_name(s.mode), P.F_skin);
     ctrl_param_set("fmax", 8.0f);
     ctrl_clear(0);
+
+    /* ---- press / force: fast. Gearbox friction that grows with the load (bench), a pulse
+     * that grows with the pressure (10 %), soft / medium / stiffening tissue ---- */
+    {
+        static const struct { double ks, ks2; const char *name; } tis[] = {
+            {1.5, 0.0, "soft"}, {3.0, 0.0, "medium"}, {0.5, 4.0, "stiffening"}};
+        g_stiction = 0.28; g_fric_n = 0.04; g_pulse = 1.0; g_pulse_rel = 0.1;
+        for (int i = 0; i < 3; i++) {
+            ctrl_pos(0, 0.0f);
+            run(4.0);
+            ctrl_clear(0);
+            P.skin = 1; P.xs = 1.5; P.ks = tis[i].ks; P.ks2 = tis[i].ks2;
+            const double tgt = 100;
+            ctrl_press(0, (float)tgt);
+            seek_res_t q = seek_run(12.0, tgt, 0.06 * tgt, truth_p);
+            char name[64];
+            snprintf(name, sizeof(name), "press 100 hPa, %s tissue: fast", tis[i].name);
+            s = st();
+            check(name, q.reach >= 0 && q.reach < 6.0 && q.peak < 1.15 * tgt && q.starts <= 7 && q.starts_after <= 1 &&
+                  s.fault == 0 && s.mode == CTRL_PRESS, "reached in %.2f s, peak %.0f, motor starts %d (%d after) fault=0x%02x",
+                  q.reach, q.peak, q.starts, q.starts_after, s.fault);
+        }
+
+        /* force, then new levels while holding (a sweep): the stiffness is kept */
+        ctrl_pos(0, 0.0f);
+        run(4.0);
+        ctrl_clear(0);
+        P.ks = 3.0; P.ks2 = 0;
+        static const float lv[] = {2.0f, 4.0f, 1.0f};
+        for (int i = 0; i < 3; i++) {
+            ctrl_force(0, lv[i]);
+            seek_res_t q = seek_run(10.0, lv[i], 0.06 * lv[i] + 0.05, truth_f);
+            char name[64];
+            snprintf(name, sizeof(name), "force %.0f N%s: fast", lv[i], i ? " (next level)" : "");
+            s = st();
+            check(name, q.reach >= 0 && q.reach < (i ? 4.5 : 6.0) && q.peak < 1.15 * fmax(lv[i], i ? lv[i - 1] : 0) + 0.1 &&
+                  q.starts_after <= 1 && s.fault == 0, "reached in %.2f s, peak %.2f N, motor starts %d (%d after) fault=0x%02x",
+                  q.reach, q.peak, q.starts, q.starts_after, s.fault);
+        }
+
+        /* the tissue gives way while holding (relaxing, the wrist moves): steps back to it */
+        P.xs += 0.15;
+        seek_res_t q = seek_run(8.0, 1.0, 0.11, truth_f);
+        s = st();
+        check("force held: tissue gave way -> back to it", q.reach >= 0 && q.reach < 6.0 && s.fault == 0,
+              "reached in %.2f s, true=%.2f N, motor starts %d", q.reach, P.F_skin, q.starts);
+        /* ---- fine moves: a motor that takes ~8 ms to spin up, a stiff wrist (Dec 2026 on the
+         * device: 1.5 -> 1.2 N did nothing, the move was below what a position move can do;
+         * and every new Force after a STOP approached again: big steps in the data) ---- */
+        g_tau_m = 0.008;
+        g_stiction = 0.28; g_fric_n = 0.04; g_pulse = 1.0; g_pulse_rel = 0.1;
+        ctrl_pos(0, 0.0f);
+        run(4.0);
+        ctrl_clear(0);
+        P.skin = 1; P.xs = 1.5; P.ks = 12.0; P.ks2 = 0;
+        ctrl_force(0, 1.5f);
+        q = seek_run(10.0, 1.5, 0.06 * 1.5 + 0.05, truth_f);
+        check("stiff wrist: force 1.5 N", q.reach >= 0 && q.reach < 6.0, "reached in %.2f s, true=%.2f N, motor starts %d",
+              q.reach, P.F_skin, q.starts);
+        double x0 = s_br[0].x_shaft;
+        int jogs0 = g_jogs;
+        ctrl_force(0, 1.2f);
+        q = seek_run(8.0, 1.2, 0.06 * 1.2 + 0.03, truth_f);
+        check("stiff wrist: 1.5 -> 1.2 N acts, fine moves only", q.reach >= 0 && q.reach < 4.0 && g_jogs > jogs0 &&
+              fabs(s_br[0].x_shaft - x0) < 0.12, "reached in %.2f s, true=%.2f N, cord %.3f mm, %d pulses",
+              q.reach, P.F_skin, s_br[0].x_shaft - x0, g_jogs - jogs0);
+
+        /* STOP, the tissue relaxes, Force again: from here, no new approach */
+        ctrl_idle(0);
+        run(1.0);
+        P.xs += 0.02;
+        run(2.0);
+        x0 = s_br[0].x_shaft;
+        double f0 = P.F_skin, xmax = 0;
+        ctrl_force(0, 1.2f);
+        int reach_k = -1;
+        for (int k = 0; k < 1600; k++) {
+            run(0.005);
+            xmax = fmax(xmax, fabs(s_br[0].x_shaft - x0));
+            if (fabs(P.F_skin - 1.2) <= 0.06 * 1.2 + 0.03) { if (reach_k < 0) reach_k = k; } else reach_k = -1;
+        }
+        check("STOP, relaxed, Force again: fine, no approach", reach_k >= 0 && reach_k * 0.005 < 4.0 && xmax < 0.12,
+              "%.2f -> %.2f N in %.2f s, cord moved at most %.3f mm", f0, P.F_skin, reach_k * 0.005, xmax);
+
+        /* holding through slow drift (0.05 mm/min) and Mayer waves (0.1 Hz): small, spaced corrections */
+        P.ks = 4.0;
+        ctrl_force(0, 2.0f);
+        run(10.0);
+        const double xs0 = P.xs;
+        jogs0 = g_jogs;
+        double jump = 0, f_prev = P.F_skin, worst = 0;
+        int k_jog = -100, njog = 0;
+        for (int k = 0; k < 90 * 200; k++) {
+            const double t = k * 0.005;
+            P.xs = xs0 - 0.05 * t / 60.0 + 0.01 * sin(2 * M_PI * 0.1 * t);
+            run(0.005);
+            if (g_jogs != jogs0 + njog) {
+                njog = g_jogs - jogs0;
+                k_jog = k;
+                f_prev = P.F_skin;
+            }
+            if (k == k_jog + 40) {
+                jump = fmax(jump, fabs(P.F_skin - f_prev));     /* what one correction did (0.2 s) */
+            }
+            if (k > 30 * 200) {
+                worst = fmax(worst, fabs(P.F_skin - 2.0));
+            }
+        }
+        s = st();
+        check("holding through drift + Mayer waves: small corrections", njog >= 1 && njog <= 12 && jump < 0.1 &&
+              worst < 0.25 && s.mode == CTRL_FORCE && s.fault == 0,
+              "%d pulses in 90 s, largest change by one %.3f N, worst error %.2f N", njog, jump, worst);
+
+        /* track 0: holding never moves */
+        ctrl_param_set("track", 0);
+        jogs0 = g_jogs;
+        double th0 = P.th;
+        for (int k = 0; k < 30 * 200; k++) {
+            P.xs = xs0 - 0.05 - 0.05 * k * 0.005 / 60.0;
+            run(0.005);
+        }
+        check("track 0: holding never moves", g_jogs == jogs0 && fabs(P.th - th0) < 1e-6, "pulses %d, dth %.5f",
+              g_jogs - jogs0, P.th - th0);
+        ctrl_param_set("track", 1);
+        g_tau_m = 0; g_w = 0;
+        g_stiction = g_fric_n = 0; g_pulse = 2.0; g_pulse_rel = 0;
+        P.skin = 0; P.xs = 1.5; P.ks = 4.0;
+        ctrl_pos(0, 0.0f);
+        run(4.0);
+        ctrl_clear(0);
+    }
 
     load_cal_ex(argc > 1 ? argv[1] : "cal_A.txt", 1);   /* shaft only */
     s = st();

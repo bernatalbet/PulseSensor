@@ -142,19 +142,19 @@ Estimates per branch: `x_shaft` (cord position from the calibrated shaft angle, 
 the turn nearest to `x_plat` is taken when sampling starts), `x_plat` (from the platform table,
 extrapolation limited to ±1 mm), `p_dc` (mean of the 3 sensors, low-passed τ = 0.3 s: the zeroed
 pressure when a pressure zero is stored, the same as the host plots; without one, relative to a
-baseline captured at start / `ctrl zero`). In `press`/`force` the moving target stays within
-0.3 mm of the cord position, so a blocked arm does not wind it up.
+baseline captured at start / `ctrl zero`), and `p_fast`, the same low-passed only τ = 30 ms
+(`press`/`force` stop their moves on it).
 
 | Mode | Behavior |
 |------|----------|
 | `idle` | control does not drive the motor; manual jogs allowed |
 | `pos <mm>` | P control on `x_shaft` with friction offset (`dmin`), duty limit (`dmax`) and slew. While the shaft is stuck short of the target (friction plus load), friction duty is added (+0.5 % per 5 ms, up to `dmax`) and kept while it moves; reset when the error changes sign. Inside the deadband it brakes and stays braked until the error leaves twice the deadband. `press`, `force` and `wave` use the same loop |
-| `press <hPa>` | moves the position target at a rate ∝ pressure error (max `vmax`) |
+| `press <hPa>` | position moves at full duty (`dmax`), not a gain: the force per mm of cord differs between people and with depth (nothing in the air gap, then the tissue stiffens). **Approach**: towards the bottom (top when releasing) until `p_fast` has covered `sfrac` (50 %) of the change, at least 0.1 mm, then brake. **Steps**: braked for `settle` (1 s), the value is the mean of `p_fast` over its last 0.85 s (about one beat); stiffness = change / cord moved since the previous point (after the approach: from where it first saw 15 % of the change, i.e. contact); move `sgain` (0.7) × error / stiffness when pressing, all of it when releasing, at most `sstep` (1.5 mm), and brake on arrival. A move is cut short when `p_fast` passes the target by more than the tolerance plus the pulse ripple (measured while braked). **Hold**: within `stol` (4 %, at least 2 hPa / 0.03 N), or when the step would be under half the smallest the cord can make (0.04 mm): braked. New steps only when the value averaged over the pulse (τ 1.5 s) leaves 1.5 × the band (the tissue relaxing, the wrist moving); a new target while holding keeps the stiffness and steps at once. A winding move that advances < 0.05 mm in 0.5 s (blocked, or more force than the motor has) holds there, flags `stall` and makes no new steps until the next command. Nothing under the head: down to the bottom limit, hold, flag `range`. Typical (simulation, bench friction): 1.5–4.5 s to within 6 %, 2–5 motor starts, braked afterwards (the old rate loop: > 15 s on the device) |
 | `retension` (auto) | slack detected → wind until shaft and platform agree, then resume. The duty rises from `retension` to `dmax` while the shaft does not turn; still stalled there → idle. `ctrl <b> rewind` does the same on demand for any length of loose cord (up to 90 %), then idles and clears the faults; with the arm behind the cord it unwinds instead (as `unwind`). It stops by position (cord and arm agree), not by the motor slowing down |
 | `unwind` (auto) | breakaway → release the cord (duty `kp·mismatch + dmin`, between `relief` and `dmax`, so as fast as a position move while far away; more while the shaft does not turn) until `x_shaft − x_plat < slack/2`, so the protection platform drops back onto its magnets; then idle with the faults cleared. Gives up (idle, breakaway latched, no retry until `clear`/`rewind`/a new move) after releasing the largest mismatch seen + 0.5 mm (a fast push keeps growing it after the guard trips), below −1 mm, or on a stall. `ctrl <b> idle` / a motor command stops it the same way |
 | `relief` (auto) | pressure > `pmax` or force > `fmax` → release until 85 % or the top (`x_shaft` = 0), then idle |
 | `wave` | `ctrl wave [<mm> [<s>]]`: every calibrated branch follows a sine from the top to `mm` (default 3, limited to its travel − 0.2 mm) with period `s` (default 4), 120° between branches, fading in over the first cycle; runs until `ctrl park`, `ctrl all idle` or another command |
-| `force <N>` | like `press`, on the calibrated force estimate (`kforce`, `fmax`) |
+| `force <N>` | like `press`, on the calibrated force estimate (from `p_dc` / `p_fast` and the force table; guard `fmax`) |
 
 Guards (+ = cord wound / platform toward the wrist):
 
@@ -190,7 +190,10 @@ Python pipeline (`tests/gen_cal_cmds.py`). Scenarios: position, release, pressur
 slack/re-tension, breakaway latch, overpressure relief, stall at an early stop without a
 false breakaway, 0.2 mm steps against a growing load with friction (no stall, no hunting),
 force control from pressure (with a scale-style calibration in the simulation), force
-overload relief, partial calibration uploads. It also showed that the old force calibration
+overload relief, partial calibration uploads. Press / force speed: bench gearbox friction
+(grows with the load), a pulse of 10 % of the pressure, soft / medium / stiffening tissue
+(the skin model can stiffen: `ks2`), a level sweep (2 → 4 → 1 N), tissue giving way while
+holding, a blocked arm. It also showed that the old force calibration
 must be off during a new one, and that `brk` must exceed the normal stretch. This test found two host/firmware convention bugs before hardware
 (table printing precision, flat table start), both fixed.
 

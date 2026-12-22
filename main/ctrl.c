@@ -105,6 +105,20 @@ typedef struct {
     bool applied_valid;
     float f_est, f_target;          /* N */
     bool have_f;
+    float p_fast, f_fast;           /* the same, low-passed only tau 30 ms: stops a fast move in time */
+    /* press / force: approach, steps from the measured stiffness, hold (seek_slot) */
+    uint8_t sk_phase;
+    int8_t sk_dir;                  /* +1: more pressure (wind), -1: less */
+    bool sk_contact, sk_stopped, sk_stuck;
+    float sk_x0, sk_y0;             /* cord position and value when the approach started */
+    float sk_ckx;                   /* moving: cord position at the last progress check */
+    float sk_xp, sk_yp;             /* previous point (settled, or where the approach saw contact) */
+    float sk_k;                     /* stiffness: value per mm of cord, 0 = unknown */
+    float sk_avg;                   /* hold: value averaged over pulses (tau SK_AVG_S) */
+    float sk_sum;                   /* settling: sum of the fast value */
+    int sk_cnt;
+    float sk_rip;                   /* pulse ripple of the fast value while braked */
+    int sk_t, sk_mt, sk_n;          /* slots settled / in hold out of band; slots moving; steps */
     float bp[3];                    /* platform (arm) field, mT, latest slot */
     /* probe */
     float pr_duty, pr_max_deg, pr_bthr, pr_unw0, pr_deg;
@@ -118,10 +132,10 @@ typedef struct {
 
 typedef struct {
     float kp, dmin, dmax, slew, deadband;
-    float kpress, vmax;
     float slack, brk, pmax, relief, retension;
     float stall_duty, stall_deg, stall_ms;
-    float kforce, fmax;
+    float fmax;
+    float sfrac, sgain, settle, stol, sstep;
 } cfg_t;
 
 static cfg_t s_cfg = {
@@ -130,8 +144,6 @@ static cfg_t s_cfg = {
     .dmax = 0.70f,
     .slew = 0.02f,       /* duty change per 5 ms slot */
     .deadband = 0.03f,   /* mm */
-    .kpress = 0.02f,     /* mm/s of target motion per hPa of error */
-    .vmax = 1.0f,        /* mm/s */
     .slack = 0.30f,      /* mm */
     .brk = 1.00f,        /* mm */
     .pmax = 1000.0f,     /* hPa: zeroed pressure (or above the baseline without a zero) */
@@ -140,8 +152,13 @@ static cfg_t s_cfg = {
     .stall_duty = 0.30f,
     .stall_deg = 0.5f,   /* per 100 ms */
     .stall_ms = 400.0f,
-    .kforce = 0.3f,      /* mm/s of target motion per N of error */
     .fmax = 8.0f,        /* N */
+    /* press / force */
+    .sfrac = 0.5f,       /* approach at full speed until this fraction of the change is seen */
+    .sgain = 0.7f,       /* fraction of the step the measured stiffness asks for (from below) */
+    .settle = 1.0f,      /* s braked after each move; the value is the mean of its last 0.85 s */
+    .stol = 0.04f,       /* tolerance, fraction of the target (at least 2 hPa / 0.03 N) */
+    .sstep = 1.5f,       /* largest step, mm */
 };
 
 typedef struct {
@@ -153,13 +170,15 @@ typedef struct {
 static const param_t s_params[] = {
     {"kp", &s_cfg.kp, 0, 10},             {"dmin", &s_cfg.dmin, 0, 0.9f},
     {"dmax", &s_cfg.dmax, 0.05f, 0.95f},  {"slew", &s_cfg.slew, 0.001f, 1},
-    {"deadband", &s_cfg.deadband, 0, 2},  {"kpress", &s_cfg.kpress, 0, 1},
-    {"vmax", &s_cfg.vmax, 0.01f, 20},     {"slack", &s_cfg.slack, 0.05f, 5},
+    {"deadband", &s_cfg.deadband, 0, 2},  {"slack", &s_cfg.slack, 0.05f, 5},
     {"brk", &s_cfg.brk, 0.1f, 10},        {"pmax", &s_cfg.pmax, 1, 3000},
     {"relief", &s_cfg.relief, 0.05f, 0.95f}, {"retension", &s_cfg.retension, 0.05f, 0.95f},
     {"stall_duty", &s_cfg.stall_duty, 0.05f, 1}, {"stall_deg", &s_cfg.stall_deg, 0, 20},
     {"stall_ms", &s_cfg.stall_ms, 50, 5000},
-    {"kforce", &s_cfg.kforce, 0, 10},     {"fmax", &s_cfg.fmax, 0.1f, 50},
+    {"fmax", &s_cfg.fmax, 0.1f, 50},
+    {"sfrac", &s_cfg.sfrac, 0.2f, 0.9f},  {"sgain", &s_cfg.sgain, 0.1f, 1.5f},
+    {"settle", &s_cfg.settle, 0.1f, 5},   {"stol", &s_cfg.stol, 0.005f, 0.5f},
+    {"sstep", &s_cfg.sstep, 0.1f, 10},
 };
 
 static cal_data_t s_cal[NUM_BRANCHES];
@@ -339,7 +358,7 @@ static void estimate(int b, br_t *r, const cal_data_t *c, const sense_sample_t *
             r->p0 = 0;                              /* the stored zero is the reference */
             if (!r->p0_ok) {
                 r->p0_ok = true;
-                r->p_dc = mean;
+                r->p_dc = r->p_fast = mean;
             }
         }
         if (!r->p0_ok) {
@@ -347,11 +366,12 @@ static void estimate(int b, br_t *r, const cal_data_t *c, const sense_sample_t *
             if (++r->p0_n >= P0_FRAMES) {
                 r->p0 = (float)(r->p0_acc / r->p0_n);
                 r->p0_ok = true;
-                r->p_dc = 0;
+                r->p_dc = r->p_fast = 0;
             }
         } else {
-            const float a = DT / (0.3f + DT);
+            const float a = DT / (0.3f + DT), af = DT / (0.03f + DT);
             r->p_dc += a * ((mean - r->p0) - r->p_dc);
+            r->p_fast += af * ((mean - r->p0) - r->p_fast);
         }
     }
 
@@ -465,7 +485,255 @@ static void estimate_force(br_t *r, const cal_data_t *c)
         /* not limited to >= 0: a zero that drifts negative (temperature) must not cut the
          * pulse flat; the table goes below 0 hPa on the tangent at the origin */
         r->f_est = interp_tab(c->fp_x, c->fp_N, c->fp_n, r->p_dc);
+        r->f_fast = interp_tab(c->fp_x, c->fp_N, c->fp_n, r->p_fast);
         r->have_f = true;
+    }
+}
+
+/* ------------------------------------------------------------------ press / force
+ *
+ * The force on the wrist grows with the cord position in a way that differs between people
+ * and with depth (nothing in the air gap, then the tissue stiffens). So instead of a fixed
+ * gain, every move is a whole position move at full duty:
+ *   approach: from the start towards the bottom (top when releasing) until the fast value
+ *             has covered sfrac of the change, then brake;
+ *   step:     braked for settle s, read the value (mean over the settle window: about one
+ *             beat), stiffness = change / cord moved since the previous point (the
+ *             approach's point is where it first saw contact), move sgain * error /
+ *             stiffness when pressing, all of it when releasing (at most sstep), and again;
+ *   hold:     within stol: stay braked. Only the value averaged over a few beats, out of
+ *             1.5x the band, starts new steps (a motor that keeps correcting would show in
+ *             the pulse).
+ * A move is cut short when the fast value passes the target by more than the tolerance and
+ * the pulse ripple (measured while braked). */
+enum { SK_START, SK_APPROACH, SK_MOVE, SK_HOLD };
+#define SK_CONTACT      0.15f       /* contact: this fraction of the change seen */
+#define SK_MIN_DX       0.05f       /* mm of cord between two points for a stiffness */
+#define SK_APPR_MIN     0.10f       /* an approach moves at least this far (mm) before the
+                                     * fraction can stop it: a pulse alone must not */
+#define SK_LOST_DX      0.30f       /* this much cord and no change: no contact (any more) */
+#define SK_SKIP_S       0.15f       /* settling: the first part is left out of the mean */
+#define SK_HOLD_S       2.0f        /* hold at least this long before new steps */
+#define SK_AVG_S        1.5f        /* hold: average over the pulse (1.2 Hz: ripple / 11) */
+#define SK_RIP_S        3.0f        /* pulse ripple: peak detector decay */
+#define SK_MOVE_S       4.0f        /* a step not arrived by then: stop where it is */
+#define SK_PROG_S       0.5f        /* moving: less than SK_MIN_DX of cord in this time = blocked */
+#define SK_MAX_STEPS    10          /* then hold (the band of the hold is wider) */
+
+static float seek_target(const br_t *r) { return r->mode == CTRL_FORCE ? r->f_target : r->p_target; }
+
+static float seek_value(const br_t *r, bool fast)
+{
+    if (r->mode == CTRL_FORCE) {
+        return fast ? r->f_fast : r->f_est;
+    }
+    return fast ? r->p_fast : r->p_dc;
+}
+
+static float seek_tol(const br_t *r)
+{
+    return fmaxf(s_cfg.stol * fabsf(seek_target(r)), r->mode == CTRL_FORCE ? 0.03f : 2.0f);
+}
+
+/* The fast value is past the target in the direction of the move (a pulse peak is not). */
+static bool seek_passed(const br_t *r, float yf)
+{
+    return r->sk_dir * (yf - seek_target(r)) > seek_tol(r) + r->sk_rip;
+}
+
+static void seek_hold(br_t *r, float y)
+{
+    r->sk_phase = SK_HOLD;
+    r->sk_avg = y;
+    r->sk_t = 0;
+}
+
+/* Direction to go for error e from here, 0 = nothing to do (also at the ends of the stroke). */
+static int seek_dir(br_t *r, const cal_data_t *c, float e)
+{
+    if (fabsf(e) <= seek_tol(r)) {
+        return 0;
+    }
+    if (e < 0 && r->x_shaft <= 0.02f) {
+        return 0;                               /* at the top: nothing left to release */
+    }
+    if (e > 0 && r->x_shaft >= x_bottom(c) - 0.05f) {
+        r->fault |= CF_RANGE;                   /* nothing (more) under the head */
+        return 0;
+    }
+    return e > 0 ? 1 : -1;
+}
+
+static void seek_approach(br_t *r, const cal_data_t *c, float y)
+{
+    const int dir = seek_dir(r, c, seek_target(r) - y);
+    if (!dir) {
+        seek_hold(r, y);
+        return;
+    }
+    r->sk_dir = (int8_t)dir;
+    r->sk_x0 = r->x_shaft;
+    r->sk_y0 = y;
+    r->sk_xp = r->x_shaft;                      /* replaced by the contact point */
+    r->sk_yp = y;
+    r->sk_contact = r->sk_stopped = false;
+    r->x_target = dir > 0 ? x_bottom(c) : 0.0f;
+    r->sk_t = r->sk_mt = 0;
+    r->sk_ckx = r->x_shaft;
+    r->sk_phase = SK_APPROACH;
+    pos_reset(r);
+}
+
+/* Settled at value y: new stiffness from the previous point, then the next step (or hold). */
+static void seek_step(br_t *r, const cal_data_t *c, float y)
+{
+    const float x = r->x_shaft, tol = seek_tol(r);
+    const float dx = x - r->sk_xp, dy = y - r->sk_yp;
+    if (fabsf(dx) >= SK_MIN_DX && fabsf(dy) >= tol && dy / dx > 0) {
+        r->sk_k = dy / dx;
+    } else if (fabsf(dx) >= SK_LOST_DX && fabsf(dy) < 0.25f * tol) {
+        r->sk_k = 0;                            /* no contact (any more): approach again */
+    }                                           /* else (a small step, within the pulse): keep it */
+    r->sk_xp = x;
+    r->sk_yp = y;
+    const float e = seek_target(r) - y;
+    const int dir = seek_dir(r, c, e);
+    if (!dir || ++r->sk_n > SK_MAX_STEPS) {
+        seek_hold(r, y);
+        return;
+    }
+    if (r->sk_k <= 0) {
+        seek_approach(r, c, y);
+        return;
+    }
+    /* pressing: sgain of the way (the tissue stiffens, never overshoot); releasing: all of
+     * it (ending a little low does no harm) */
+    const float want = e / r->sk_k;
+    float step = clampf((dir > 0 ? s_cfg.sgain : 1.0f) * want, -s_cfg.sstep, s_cfg.sstep);
+    const float min_step = 2.5f * s_cfg.deadband;   /* less would stay inside the deadband */
+    if (fabsf(want) < 0.5f * min_step) {
+        seek_hold(r, y);                        /* finer than the cord can be placed: as good as it gets */
+        return;
+    }
+    if (fabsf(step) < min_step) {
+        step = (float)dir * min_step;
+    }
+    r->sk_dir = (int8_t)dir;
+    r->x_target = clampf(x + step, 0.0f, x_bottom(c));
+    r->sk_stopped = false;
+    r->sk_t = r->sk_mt = 0;
+    r->sk_ckx = x;
+    r->sk_phase = SK_MOVE;
+    pos_reset(r);
+}
+
+/* Brake here (the position loop holds the cord where it is now), then settle. */
+static void seek_stop(br_t *r)
+{
+    r->x_target = r->x_shaft;
+    r->sk_stopped = true;
+    r->sk_t = 0;
+    r->sk_phase = SK_MOVE;
+    pos_reset(r);
+}
+
+/* A press / force move under way (not stopping, not settling, not holding). */
+static bool seek_moving(const br_t *r)
+{
+    return (r->mode == CTRL_PRESS || r->mode == CTRL_FORCE) && !r->sk_stopped &&
+           (r->sk_phase == SK_APPROACH || r->sk_phase == SK_MOVE);
+}
+
+/* Winding at full duty and the cord does not follow (blocked, or more force than the motor
+ * has): hold where it is, flag it, no new steps until a new command. Does not rely on the
+ * stall guard, whose window a noisy shaft angle can keep resetting. */
+static bool seek_blocked(br_t *r)
+{
+    /* winding only: a release may wait for the arm (the return magnets, a finger on it) */
+    if (++r->sk_mt % (int)(SK_PROG_S / DT) || r->sk_dir < 0) {
+        return false;
+    }
+    if (fabsf(r->x_shaft - r->sk_ckx) >= SK_MIN_DX) {
+        r->sk_ckx = r->x_shaft;
+        return false;
+    }
+    r->fault |= CF_STALL;
+    r->sk_stuck = true;
+    r->x_target = r->x_shaft;
+    pos_reset(r);
+    seek_hold(r, seek_value(r, false));
+    return true;
+}
+
+/* One slot: sets x_target for the position loop. */
+static void seek_slot(br_t *r, const cal_data_t *c)
+{
+    const float tgt = seek_target(r), yf = seek_value(r, true);
+    /* pulse ripple: the fast value around a settled one (settling: the mean so far, after
+     * the first part; holding: the average), decaying peak */
+    r->sk_rip *= 1.0f - DT / SK_RIP_S;
+    if (r->sk_phase == SK_HOLD) {
+        r->sk_rip = fmaxf(r->sk_rip, fabsf(yf - r->sk_avg));
+    } else if (r->sk_phase == SK_MOVE && r->pos_held && r->sk_cnt >= 20) {
+        r->sk_rip = fmaxf(r->sk_rip, fabsf(yf - r->sk_sum / (float)r->sk_cnt));
+    }
+    switch (r->sk_phase) {
+    case SK_START:
+        r->sk_n = 0;
+        seek_approach(r, c, seek_value(r, false));
+        break;
+    case SK_APPROACH: {
+        const float e0 = r->sk_dir * (tgt - r->sk_y0), seen = r->sk_dir * (yf - r->sk_y0);
+        if (!r->sk_contact && seen >= SK_CONTACT * e0) {
+            r->sk_contact = true;
+            r->sk_xp = r->x_shaft;
+            r->sk_yp = yf;
+        }
+        /* or at the end of the stroke (bottom: above the stop; nothing under the head, the
+         * step after settling flags it) */
+        if ((seen >= s_cfg.sfrac * e0 && fabsf(r->x_shaft - r->sk_x0) >= SK_APPR_MIN) || seek_passed(r, yf) ||
+            r->sk_dir * (r->x_target - r->x_shaft) <= s_cfg.deadband) {
+            seek_stop(r);
+        } else {
+            seek_blocked(r);
+        }
+        break;
+    }
+    case SK_MOVE:
+        if (!r->sk_stopped && (seek_passed(r, yf) || r->sk_dir * (r->x_target - r->x_shaft) <= s_cfg.deadband)) {
+            seek_stop(r);       /* arrived, or past the target value: brake, steps go on from here */
+        } else if (!r->pos_held) {
+            r->sk_t = 0;
+            if (!r->sk_stopped && !seek_blocked(r) && r->sk_mt * DT > SK_MOVE_S) {
+                seek_stop(r);
+            }
+        } else {
+            const int skip = (int)(SK_SKIP_S / DT);
+            if (r->sk_t == skip) {
+                r->sk_sum = 0;
+                r->sk_cnt = 0;
+            }
+            if (++r->sk_t > skip) {
+                r->sk_sum += yf;
+                r->sk_cnt++;
+            }
+            if (r->sk_t * DT >= s_cfg.settle) {
+                seek_step(r, c, r->sk_cnt ? r->sk_sum / (float)r->sk_cnt : seek_value(r, false));
+            }
+        }
+        break;
+    case SK_HOLD:
+        /* the reading a step ended on may still have some pulse in it: once averaged over a
+         * few beats, a value still out of 1.5x the band (or drifting out, e.g. the tissue
+         * relaxing) starts new steps */
+        r->sk_avg += DT / (SK_AVG_S + DT) * (seek_value(r, false) - r->sk_avg);
+        if (r->sk_t * DT < SK_HOLD_S) {
+            r->sk_t++;
+        } else if (!r->sk_stuck && fabsf(tgt - r->sk_avg) > 1.5f * seek_tol(r)) {
+            r->sk_n = 0;
+            seek_step(r, c, r->sk_avg);
+        }
+        break;
     }
 }
 
@@ -629,18 +897,8 @@ static void control(int b, br_t *r, const cal_data_t *c, bool mag_ok, action_t *
         }
         break;
     case CTRL_FORCE:
-    case CTRL_PRESS: {
-        float v = r->mode == CTRL_FORCE ? s_cfg.kforce * (r->f_target - r->f_est)
-                                        : s_cfg.kpress * (r->p_target - r->p_dc);
-        v = clampf(v, -s_cfg.vmax, s_cfg.vmax);
-        /* anti-windup: the target stays near the arm (a blocked arm must not run it away) */
-        r->x_target = clampf(clampf(r->x_target + v * DT, r->x_shaft - 0.3f, r->x_shaft + 0.3f), 0.0f, x_bottom(c));
-        if (v > 0 && r->x_target >= x_bottom(c) && r->x_shaft > x_bottom(c) - 0.1f) {
-            /* at the bottom and still below the target pressure / force (nothing under the
-             * head): hold there and report it, never push the motor into the stop */
-            r->fault |= CF_RANGE;
-        }
-    }
+    case CTRL_PRESS:
+        seek_slot(r, c);
         __attribute__((fallthrough));
     case CTRL_WAVE:
         if (r->mode == CTRL_WAVE) {
@@ -667,7 +925,10 @@ static void control(int b, br_t *r, const cal_data_t *c, bool mag_ok, action_t *
                 r->pos_dir = dir;
             }
             r->pos_held = false;
-            const float base = fminf(s_cfg.kp * ae + s_cfg.dmin, s_cfg.dmax);
+            /* press / force moves: full duty (the P term of a step of tenths of a mm, against
+             * friction that grows with the load, crawls without ever counting as stuck); they
+             * brake as soon as they arrive (seek_slot) */
+            const float base = seek_moving(r) ? s_cfg.dmax : fminf(s_cfg.kp * ae + s_cfg.dmin, s_cfg.dmax);
             /* boost only once the slew has delivered the duty asked for, and the shaft still does not turn */
             if (fabsf(r->u) >= base + r->pos_boost - 0.005f && shaft_stuck(r)) {
                 r->pos_boost += RT_BOOST;
@@ -704,6 +965,13 @@ static void control(int b, br_t *r, const cal_data_t *c, bool mag_ok, action_t *
             r->cool_cnt = 60;            /* 300 ms */
             r->stall_cnt = 0;
             r->pos_boost = 0;            /* the retry builds the friction duty up again */
+            if (r->mode == CTRL_PRESS || r->mode == CTRL_FORCE) {
+                /* can't go further (the motor's limit, or blocked): hold where it is, no
+                 * new steps until a new command; the target does not run away */
+                r->x_target = r->x_shaft;
+                r->sk_stuck = true;
+                seek_hold(r, seek_value(r, false));
+            }
             if (rt) {                    /* can't turn it: give up instead of retrying for ever */
                 r->unwind_hold |= r->mode == CTRL_UNWIND;
                 r->mode = CTRL_IDLE;
@@ -853,6 +1121,10 @@ static esp_err_t set_mode(int b, ctrl_mode_t m, float target)
     } else if (m == CTRL_PRESS && !r->p0_ok) {
         err = ESP_ERR_NOT_FINISHED;           /* baseline not captured yet */
     } else {
+        /* a new level while holding the last one: braked and settled there, the stiffness
+         * measured on the way is still good, so the steps start at once */
+        const bool keep = m == r->mode && (m == CTRL_PRESS || m == CTRL_FORCE) && r->sk_phase == SK_HOLD &&
+                          r->sk_k > 0 && !r->sk_stuck && r->pos_held;
         if (m == CTRL_POS) {
             r->x_target = clampf(target, 0.0f, x_bottom(c));
         } else {
@@ -861,11 +1133,26 @@ static esp_err_t set_mode(int b, ctrl_mode_t m, float target)
             } else {
                 r->p_target = clampf(target, 0.0f, s_cfg.pmax * 0.95f);
             }
-            r->x_target = r->have_xs ? clampf(r->x_shaft, 0.0f, x_bottom(c)) : 0.0f;
+            r->sk_stuck = false;
+            r->sk_n = 0;
+            if (keep) {
+                r->sk_phase = SK_MOVE;          /* "arrived and settled": the next slot steps */
+                r->sk_stopped = true;
+                r->sk_t = (int)(s_cfg.settle / DT);
+                r->sk_sum = r->sk_avg;          /* on the value averaged while holding */
+                r->sk_cnt = 1;
+            } else {
+                r->x_target = r->have_xs ? clampf(r->x_shaft, 0.0f, x_bottom(c)) : 0.0f;
+                r->sk_phase = SK_START;
+                r->sk_k = 0;
+                r->sk_rip = 0;
+            }
         }
         r->gap_ref = r->have_xs && r->have_xp ? fmaxf(r->x_plat - r->x_shaft, 0.0f) : 0.0f;
         r->unwind_hold = false;
-        pos_reset(r);
+        if (!keep) {
+            pos_reset(r);
+        }
         r->mode = m;
         r->applied_valid = false;
     }
