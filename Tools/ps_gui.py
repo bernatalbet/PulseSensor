@@ -85,12 +85,50 @@ def branch_fit(ac: np.ndarray, prev_g: np.ndarray | None = None):
     return (-g if flip else g), float(sv[0] ** 2 / tot)
 
 
-def vein_position(g: np.ndarray) -> float:
+def artery_position(g: np.ndarray) -> float:
     """Centroid of the pulse gains, mm (0 = middle sensor). A sensor that sees the pulse
     inverted does not pull the result. Exact for the linear crossover seen with a bar."""
     gp = np.clip(g, 0.0, None)
     s = gp.sum()
     return float(gp @ POS_MM / s) if s > 0 else math.nan
+
+
+INVERTED_FRAC = 0.2     # a gain below -this x the largest |gain| = that sensor sees the pulse inverted
+
+
+def inverted_sensors(g: np.ndarray) -> list[int]:
+    """Sensors (1..3) that see the pulse clearly upside down: the pad tilts, the artery lifts the
+    other edge. Small negative gains are noise and do not count."""
+    m = float(np.abs(g).max())
+    return [i + 1 for i in range(3) if m > 0 and g[i] < -INVERTED_FRAC * m]
+
+
+def pulse_weights(g: np.ndarray) -> np.ndarray | None:
+    """Weights that make one pulse out of the 3 AC signals: least squares on the sensors that see
+    the pulse upright only. An inverted sensor gets weight 0: its waveform is the pad's tilt,
+    shaped by the pad's mechanics (no dicrotic notch), and would distort the pulse shape.
+    The pulse comes out in hPa of the strongest sensor. None: no upright sensor."""
+    gp = np.clip(g, 0.0, None)
+    if gp.max() <= 0:
+        return None
+    h = gp / gp.max()
+    return h / (h @ h)
+
+
+def artery_text(g: np.ndarray, pos: float) -> str:
+    """Artery position for the title. With an inverted sensor the pad tilts away from the artery:
+    when the strongest sensor is an outer one, the artery is at or beyond it, past what the
+    centroid (never outside the sensors) can show, so no mm figure is given then."""
+    if not np.isfinite(pos):
+        return "no common pulse"
+    inv = inverted_sensors(g)
+    if not inv:
+        return f"artery {pos:+.1f} mm"
+    which = " + ".join(f"sensor {i}" for i in inv) + " inverted"
+    k = int(np.argmax(g)) + 1
+    if k in (1, 3) and all(i != k for i in inv):
+        return f"artery at or beyond sensor {k} ({which}: pad tilting)"
+    return f"artery {pos:+.1f} mm ({which}: pad tilting)"
 
 
 def live_plot(gl, **kw):
@@ -225,7 +263,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.buf[f"{br}_pulse"].extend(self.pw[br] @ x)
 
     def _pulse_reset(self):
-        """Branch pulse fit: weights that combine the 3 AC signals into one, vein position."""
+        """Branch pulse fit: weights that combine the 3 AC signals into one, artery position."""
         self.pw = {br: np.full(3, 1 / 3) for br in BRANCHES}
         self.vpos = {br: math.nan for br in BRANCHES}
         self.pfit = {br: (None, 0.0) for br in BRANCHES}
@@ -244,9 +282,10 @@ class MainWindow(QtWidgets.QMainWindow):
             if g is None or coh < PULSE_MIN_COH:
                 self.vpos[br] = math.nan    # keep the last weights: no common pulse to fit
                 continue
-            h = g / np.abs(g).max()         # the pulse comes out in hPa of the strongest sensor
-            self.pw[br] = h / (h @ h)       # least squares p(t) from s_i = h_i * p
-            self.vpos[br] = vein_position(g)
+            w = pulse_weights(g)
+            if w is not None:
+                self.pw[br] = w
+            self.vpos[br] = artery_position(g)
 
     def _ingest(self, s):
         if s["t_us"] == 0:                  # first one after a start (older firmware): no valid time
@@ -589,10 +628,12 @@ class MainWindow(QtWidgets.QMainWindow):
         w = QtWidgets.QWidget()
         v = QtWidgets.QVBoxLayout(w)
         lbl = QtWidgets.QLabel(
-            f"One pulse per branch: its 3 sensors (DC removed as in the Pressure tab) combined with the weights "
-            f"that fit them best over the last {PULSE_WIN_S:.0f} s. Vein position: centroid of the 3 pulse "
-            f"amplitudes, 0 = sensor 2, sensors 1 / 3 at ∓{PITCH_MM} mm. Not shown while the 3 sensors "
-            f"do not see one common pulse (coherence < {PULSE_MIN_COH}).")
+            f"One pulse per branch: the sensors that see it upright (DC removed as in the Pressure tab), combined "
+            f"with the weights that fit them best over the last {PULSE_WIN_S:.0f} s. A sensor that sees the pulse "
+            f"upside down (the pad tilts) is left out: it is shown as 'inverted' in the title. Artery position: "
+            f"centroid of the upright pulse amplitudes, 0 = sensor 2, sensors 1 / 3 at ∓{PITCH_MM} mm; with an "
+            f"inverted sensor and the strongest one at an edge, the artery is at or beyond that edge. Not shown "
+            f"while the 3 sensors do not see one common pulse (coherence < {PULSE_MIN_COH}).")
         lbl.setWordWrap(True)
         v.addWidget(lbl)
         gl = pg.GraphicsLayoutWidget()
@@ -609,7 +650,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 p.setXLink(first)
             self.u_plots[br] = p
             self.u_curves[f"{br}_pulse"] = p.plot(pen=pg.mkPen(PEN[r], width=1))
-        pp = live_plot(gl, row=0, col=1, rowspan=3, title="Vein position across each branch")
+        pp = live_plot(gl, row=0, col=1, rowspan=3, title="Artery position across each branch")
         pp.setLabel("left", "mm  (sensor 1 → sensor 3)")
         pp.showGrid(x=True, y=False, alpha=0.3)
         pp.setXLink(first)
@@ -1210,8 +1251,7 @@ class MainWindow(QtWidgets.QMainWindow):
                         continue
                     ga = np.abs(g).sum()            # signed: < 0 = that sensor sees the pulse inverted
                     share = "/".join(f"{100 * x / ga:+.0f}" for x in g) if ga > 0 else "-"
-                    pos = self.vpos[br]
-                    where = f"vein {pos:+.1f} mm" if np.isfinite(pos) else "no common pulse"
+                    where = artery_text(g, self.vpos[br])
                     p.setTitle(f"{br}   {where}   coherence {coh:.2f}   sensors 1/2/3: {share} %   "
                                f"pulse {np.ptp(list(b[f'{br}_pulse'])[-int(PULSE_WIN_S * self.rate):]) * 100:.0f} Pa p-p")
         elif tab is self.mtx_w:
