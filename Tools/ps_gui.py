@@ -538,6 +538,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ac_win.valueChanged.connect(lambda _: self._ac_reset(history=True))
         row.addWidget(self.chk_ac)
         row.addWidget(self.ac_win)
+        row.addSpacing(20)
+        self.chk_same_y = QtWidgets.QCheckBox("Same vertical span per branch", checked=True)
+        self.chk_same_y.setToolTip("The 3 plots of a branch share the span of the one with the largest swing, each "
+                                   "centred on its own signal: amplitudes compare at a glance. Off: each plot scales itself")
+        self.chk_same_y.toggled.connect(self._same_y_toggled)
+        row.addWidget(self.chk_same_y)
         row.addStretch(1)
         v.addLayout(row)
         gl = pg.GraphicsLayoutWidget()
@@ -1144,6 +1150,29 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cmd("ping", quiet=True, timeout=2)
 
     # ------------------------------------------------------------------ plotting
+    def _same_y_toggled(self, on: bool):
+        if not on:                                  # back to each plot scaling itself
+            for p in self.p_plots.values():
+                p.enableAutoRange(axis="y")
+
+    def _same_y_span(self, ys: dict):
+        """Per branch: every plot gets the vertical span of the trace with the largest swing,
+        centred on its own trace, so the 3 amplitudes compare directly."""
+        for b in BRANCHES:
+            ext = {}
+            for i in range(3):
+                y = ys[f"{b}{i + 1}"]
+                y = y[np.isfinite(y)]
+                if len(y):
+                    ext[f"{b}{i + 1}"] = (float(y.min()), float(y.max()))
+            if not ext:
+                continue
+            span = max(hi - lo for lo, hi in ext.values())
+            half = 0.5 * max(span, 1e-3) * 1.05     # 5 % margin; floor so a flat line still has a range
+            for ln, (lo, hi) in ext.items():
+                mid = 0.5 * (lo + hi)
+                self.p_plots[ln].setYRange(mid - half, mid + half, padding=0)
+
     def _update_plots(self):
         while self.pending:
             self._ingest(self.pending.popleft())
@@ -1159,8 +1188,12 @@ class MainWindow(QtWidgets.QMainWindow):
         tab = self.tabs.currentWidget()
         if tab is self.press_w:
             ac = self.chk_ac.isChecked()
+            ys = {}
             for ln, c in self.p_curves.items():
-                c.setData(t, np.fromiter(b[f"{ln}_ac" if ac else ln], float))
+                ys[ln] = np.fromiter(b[f"{ln}_ac" if ac else ln], float)
+                c.setData(t, ys[ln])
+            if self.chk_same_y.isChecked():
+                self._same_y_span(ys)
             if now - self.p_title_t > 0.5:          # titles: the DC, also in the pulse view
                 self.p_title_t = now
                 for ln, p in self.p_plots.items():
